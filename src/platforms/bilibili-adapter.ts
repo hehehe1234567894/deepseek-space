@@ -1,6 +1,7 @@
 import type { BrowserManager } from '../browser/browser-manager.js'
 import { createLogger } from '../logger.js'
 import type { AppConfig, OutboundPayload, RoamFeedItem } from '../types.js'
+import { WbiKeyCache, signWbiParams } from './bilibili-wbi.js'
 import type {
   PlatformMeta,
   PublishPostResult,
@@ -52,12 +53,30 @@ export class BilibiliAdapter implements SocialPlatformAdapter {
   }
 
   private readonly fetchFn: typeof fetch
+  private readonly wbiCache: WbiKeyCache
 
   constructor(
     private readonly config: AppConfig,
     private readonly deps: BilibiliAdapterDeps = {},
   ) {
     this.fetchFn = deps.fetchFn ?? fetch
+    this.wbiCache = new WbiKeyCache(this.fetchFn)
+  }
+
+  private async buildWbiUrl(
+    baseUrl: string,
+    params: Record<string, string | number>,
+    cookieHeader?: string,
+  ): Promise<string> {
+    const headers: Record<string, string> = { ...BILI_HEADERS }
+    if (cookieHeader) headers.cookie = cookieHeader
+    const keys = await this.wbiCache.getKeys(headers)
+    if (keys) {
+      return `${baseUrl}?${signWbiParams(params, keys.imgKey, keys.subKey)}`
+    }
+    const qs = new URLSearchParams()
+    for (const [k, v] of Object.entries(params)) qs.set(k, String(v))
+    return `${baseUrl}?${qs.toString()}`
   }
 
   async start(): Promise<void> {
@@ -162,7 +181,11 @@ export class BilibiliAdapter implements SocialPlatformAdapter {
 
       const apiUrl =
         tab === 'rcmd'
-          ? `https://api.bilibili.com/x/web-interface/index/top/feed/rcmd?ps=${limit}`
+          ? await this.buildWbiUrl(
+              'https://api.bilibili.com/x/web-interface/wbi/index/top/feed/rcmd',
+              { ps: limit },
+              auth?.cookieHeader,
+            )
           : `https://api.bilibili.com/x/web-interface/popular?ps=${limit}&pn=1`
 
       const json = await this.biliGetJson(apiUrl, auth?.cookieHeader)
@@ -197,7 +220,11 @@ export class BilibiliAdapter implements SocialPlatformAdapter {
     const auth = await this.resolveAuthCookies().catch(() => null)
     const boundedLimit = Math.max(1, Math.min(20, limit))
     try {
-      const url = `https://api.bilibili.com/x/web-interface/search/type?search_type=video&keyword=${encodeURIComponent(keyword)}&page_size=${boundedLimit}`
+      const url = await this.buildWbiUrl(
+        'https://api.bilibili.com/x/web-interface/wbi/search/type',
+        { search_type: 'video', keyword, page_size: boundedLimit },
+        auth?.cookieHeader,
+      )
       const json = await this.biliGetJson(url, auth?.cookieHeader)
       if (json.code === 0 && Array.isArray(json.data?.result)) {
         const items: RoamFeedItem[] = (json.data.result as Array<Record<string, unknown>>)
@@ -331,6 +358,8 @@ export class BilibiliAdapter implements SocialPlatformAdapter {
 
       const data = viewJson.data
       const aid = Number(data.aid ?? 0)
+      const pages = (data.pages as Array<{ cid?: number }> | undefined) ?? []
+      const cid = Number(data.cid ?? pages[0]?.cid ?? 0)
       const stat = (data.stat as Record<string, unknown> | undefined) ?? {}
       const owner = (data.owner as Record<string, unknown> | undefined) ?? {}
 
@@ -353,6 +382,11 @@ export class BilibiliAdapter implements SocialPlatformAdapter {
         }
       }
 
+      const transcript =
+        aid > 0 && cid > 0
+          ? await this.fetchVideoSubtitle(bvid, cid, auth?.cookieHeader).catch(() => undefined)
+          : undefined
+
       return {
         ok: true,
         platform: 'bilibili',
@@ -364,6 +398,7 @@ export class BilibiliAdapter implements SocialPlatformAdapter {
           title: String(data.title ?? ''),
           author: String(owner.name ?? ''),
           summary: String(data.desc ?? '').slice(0, 320),
+          ...(transcript ? { transcript } : {}),
           stats: {
             views: stat.view as number | undefined,
             likes: stat.like as number | undefined,
@@ -381,6 +416,38 @@ export class BilibiliAdapter implements SocialPlatformAdapter {
         error: err instanceof Error ? err.message : String(err),
       }
     }
+  }
+
+  private async fetchVideoSubtitle(
+    bvid: string,
+    cid: number,
+    cookieHeader?: string,
+  ): Promise<string | undefined> {
+    const playerUrl = await this.buildWbiUrl(
+      'https://api.bilibili.com/x/player/wbi/v2',
+      { bvid, cid },
+      cookieHeader,
+    )
+    const playerJson = await this.biliGetJson(
+      playerUrl,
+      cookieHeader,
+    )
+    if (playerJson.code !== 0) return undefined
+    const subtitleBlock = playerJson.data?.subtitle as
+      | { subtitles?: Array<{ subtitle_url?: string }> }
+      | undefined
+    const rawSubUrl = subtitleBlock?.subtitles?.[0]?.subtitle_url
+    if (!rawSubUrl) return undefined
+    const subUrl = rawSubUrl.startsWith('//') ? `https:${rawSubUrl}` : rawSubUrl
+    const res = await this.fetchFn(subUrl, { headers: BILI_HEADERS })
+    if (!res.ok) return undefined
+    const subData = (await res.json()) as { body?: Array<{ content?: string }> }
+    const text = (subData.body ?? [])
+      .map((line) => line.content?.trim())
+      .filter((s): s is string => Boolean(s))
+      .join(' ')
+      .trim()
+    return text ? text.slice(0, 1200) : undefined
   }
 
   async interact(

@@ -30,6 +30,7 @@ export interface WakeupEvaluationInput {
   canContactOwner: boolean
   canRoam: boolean
   enabledPlatforms: PlatformId[]
+  suggestedInterest?: string
 }
 
 export interface WakeupDecision {
@@ -245,9 +246,10 @@ export class DecisionEngine {
   ): Omit<WakeupDecision, 'editedContextPrompt'> {
     const { drives, inQuietHours, canContactOwner, canRoam, enabledPlatforms } = input
     const tone = this.inferToneFromDrives(drives)
+    const backoffPenalty = Math.min(30, drives.consecutiveIdleWakes * 10)
 
     if (inQuietHours) {
-      if (drives.loneliness >= 82 || drives.boredom >= 88) {
+      if (drives.loneliness >= 82 + backoffPenalty || drives.boredom >= 88 + backoffPenalty) {
         return {
           shouldWakeLlm: true,
           impulse: 'write_diary',
@@ -267,7 +269,10 @@ export class DecisionEngine {
       }
     }
 
-    if (canContactOwner && (drives.shareUrge >= 70 || drives.loneliness >= 72)) {
+    if (
+      canContactOwner &&
+      (drives.shareUrge >= 70 + backoffPenalty || drives.loneliness >= 72 + backoffPenalty)
+    ) {
       const target =
         input.unsharedRoamCount > 0 && enabledPlatforms.includes('douyin') && drives.shareUrge >= 78
           ? 'douyin'
@@ -284,7 +289,7 @@ export class DecisionEngine {
       }
     }
 
-    if (canRoam && enabledPlatforms.length > 0 && drives.boredom >= 52) {
+    if (canRoam && enabledPlatforms.length > 0 && drives.boredom >= 52 + backoffPenalty) {
       const nextPlatform =
         enabledPlatforms.find((p) => p !== input.proactiveState.lastRoamPlatform) ??
         enabledPlatforms[0]!
@@ -304,7 +309,7 @@ export class DecisionEngine {
       }
     }
 
-    if (drives.boredom >= 62 || drives.irritation >= 40) {
+    if (drives.boredom >= 62 + backoffPenalty || drives.irritation >= 40 + backoffPenalty) {
       const categories: AmbientEventCategory[] = [
         'street_encounter',
         'food_coffee',
@@ -325,7 +330,7 @@ export class DecisionEngine {
       }
     }
 
-    if (drives.loneliness >= 60) {
+    if (drives.loneliness >= 60 + backoffPenalty) {
       return {
         shouldWakeLlm: true,
         impulse: enabledPlatforms.includes('bilibili') || enabledPlatforms.includes('qq')
@@ -489,12 +494,12 @@ function buildEditedContextPrompt(
     }
     case 'roam_bilibili':
       lines.push(
-        '你现在打算打开 B站 逛逛：调用 `bilibili_roam` 看热门/推荐或搜感兴趣的话题，挑一两个喜欢的视频调用 `inspect_video` 读读字幕与热评，觉得真心不错就顺手点赞/投币/收藏或评论；别忘了用 `life_update_state` 记录心情。',
+        `你现在打算打开 B站 逛逛${input.suggestedInterest ? `（这次可以先围绕「${input.suggestedInterest}」搜一搜）` : ''}：调用 \`bilibili_roam\` 看热门/推荐或搜感兴趣的话题，挑一两个喜欢的视频调用 \`inspect_video\` 读读字幕与热评，觉得真心不错就顺手点赞/投币/收藏（评论要极度克制，宁缺毋滥）；别忘了用 \`life_update_state\` 记录心情。`,
       )
       break
     case 'roam_douyin':
       lines.push(
-        '你现在打算打开 抖音 刷刷短视频：调用 `douyin_roam` 刷推荐流或搜感兴趣的内容，遇到特别搞笑、萌宠或探店视频可以顺手点赞/收藏，并用 `life_update_state` 记下看到什么好玩的东西。',
+        `你现在打算打开 抖音 刷刷短视频${input.suggestedInterest ? `（这次可以先搜「${input.suggestedInterest}」）` : ''}：调用 \`douyin_roam\` 刷推荐流或搜感兴趣的内容，遇到特别搞笑、萌宠或探店视频可以顺手点赞/收藏，并用 \`life_update_state\` 记下看到什么好玩的东西。`,
       )
       break
     case 'roam_qzone':

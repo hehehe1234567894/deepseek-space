@@ -1,9 +1,19 @@
 import os from 'node:os'
 import { describe, expect, it, vi } from 'vitest'
 import { BilibiliAdapter, extractBvid } from '../src/platforms/bilibili-adapter.js'
+import { mixWbiKey, signWbiParams } from '../src/platforms/bilibili-wbi.js'
 import { createTestConfig } from './fixtures.js'
 
 describe('BilibiliAdapter', () => {
+  it('computes WBI mixin key and w_rid signature deterministically', () => {
+    const imgKey = '7cd084941338484aae1ad9425b84077c'
+    const subKey = '4932caff0ff746eab6f01bf08b70ac45'
+    expect(mixWbiKey(imgKey + subKey)).toHaveLength(32)
+    const signed = signWbiParams({ foo: 'bar', bvid: 'BV1xx411c7mD' }, imgKey, subKey, 1700000000)
+    expect(signed).toContain('wts=1700000000')
+    expect(signed).toMatch(/&w_rid=[0-9a-f]{32}$/)
+  })
+
   it('extracts BV IDs from URLs and raw strings', () => {
     expect(extractBvid('https://www.bilibili.com/video/BV1xx411c7mD?p=1')).toBe('BV1xx411c7mD')
     expect(extractBvid('BV1ab411c7mD')).toBe('BV1ab411c7mD')
@@ -71,17 +81,51 @@ describe('BilibiliAdapter', () => {
     const cfg = createTestConfig(os.tmpdir())
     const fetchMock = vi.fn(async (url: string | URL, init?: RequestInit) => {
       const s = String(url)
+      if (s.includes('/web-interface/nav')) {
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            data: {
+              wbi_img: {
+                img_url: 'https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png',
+                sub_url: 'https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png',
+              },
+            },
+          }),
+        )
+      }
       if (s.includes('/view?bvid=BV1xx411c7mD')) {
         return new Response(
           JSON.stringify({
             code: 0,
             data: {
               aid: 10001,
+              cid: 20002,
               title: '周末随拍',
               desc: '西湖边散步',
               owner: { name: '林间客' },
               stat: { view: 888, like: 66, reply: 12, favorite: 20 },
             },
+          }),
+        )
+      }
+      if (s.includes('/x/player/wbi/v2')) {
+        expect(s).toContain('w_rid=')
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            data: {
+              subtitle: {
+                subtitles: [{ subtitle_url: '//aisubtitle.hdslb.com/bfs/subtitle/sub.json' }],
+              },
+            },
+          }),
+        )
+      }
+      if (s.includes('aisubtitle.hdslb.com')) {
+        return new Response(
+          JSON.stringify({
+            body: [{ content: '大家好今天带大家逛西湖' }, { content: '天气非常舒服' }],
           }),
         )
       }
@@ -112,6 +156,7 @@ describe('BilibiliAdapter', () => {
     const detail = await adapter.inspectItem('https://www.bilibili.com/video/BV1xx411c7mD')
     expect(detail.ok).toBe(true)
     expect(detail.item?.topComments?.[0]?.text).toBe('拍得真好看')
+    expect(detail.item?.transcript).toBe('大家好今天带大家逛西湖 天气非常舒服')
 
     const liked = await adapter.interact('BV1xx411c7mD', 'like')
     expect(liked.ok).toBe(true)

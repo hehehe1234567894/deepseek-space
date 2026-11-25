@@ -57,12 +57,15 @@ export function evolveDrives(
     )
 
     const nightMultiplier = localHour >= 21 || localHour < 1 ? 1.5 : 1.0
-    loneliness = clamp(loneliness + elapsedMinutes * 0.28 * nightMultiplier)
+    const coldShoulderMultiplier = prev.unansweredOutboundSince ? 0.5 : 1.0
+    loneliness = clamp(
+      loneliness + elapsedMinutes * 0.28 * nightMultiplier * coldShoulderMultiplier,
+    )
     energy = clamp(energy - elapsedMinutes * 0.14, 15, 100)
 
     if (ctx.unsharedCount > 0) {
       const factor = Math.min(2, ctx.unsharedCount)
-      shareUrge = clamp(shareUrge + elapsedMinutes * 0.35 * factor)
+      shareUrge = clamp(shareUrge + elapsedMinutes * 0.35 * factor * coldShoulderMultiplier)
     } else {
       shareUrge = clamp(shareUrge - elapsedMinutes * 0.12)
     }
@@ -85,6 +88,7 @@ export function evolveDrives(
     energy,
     lastTickAt: ctx.now.toISOString(),
     unansweredOutboundSince: prev.unansweredOutboundSince,
+    consecutiveIdleWakes: prev.consecutiveIdleWakes,
   }
 }
 
@@ -126,6 +130,7 @@ export function applyOwnerMessageEffect(
     energy,
     lastTickAt: now.toISOString(),
     unansweredOutboundSince: null,
+    consecutiveIdleWakes: 0,
   }
 }
 
@@ -133,6 +138,7 @@ export function applyImpulseCompletionEffect(
   prev: DriveState,
   impulse: WakeupImpulse,
   now: Date = new Date(),
+  producedRealWork = true,
 ): DriveState {
   let { boredom, loneliness, irritation, shareUrge, energy } = prev
 
@@ -176,5 +182,6 @@ export function applyImpulseCompletionEffect(
     energy,
     lastTickAt: now.toISOString(),
     unansweredOutboundSince: prev.unansweredOutboundSince,
+    consecutiveIdleWakes: producedRealWork ? 0 : Math.min(5, prev.consecutiveIdleWakes + 1),
   }
 }

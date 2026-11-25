@@ -3,6 +3,8 @@ dsh:
   model: "deepseek-v4-flash"
   dshHome: "./.dsh-home"
   permissionMode: "danger-full-access"
+  onlyBoundSessions: false # true = 仅在绑定会话与守护进程会话激活伴侣人设/工具，普通 DSH 会话保持原样
+  boundSessionIds: []
 
 persona:
   file: "./persona.example.yaml"
@@ -79,4 +81,15 @@ system1:
   fallbackToHeuristic: true
 
 outbox:
-  observeMode: false # true = 记录计划发送的消息/动态而不实际调用外部平台发送接口
+  observeMode: true # 默认开启试运行：记录计划发送的消息/动态而不真发；确认调性后改为 false
+  dailyLimits:
+    maxPublicCommentsPerDay: 2
+    maxPublicPostsPerDay: 2
+    maxLikesPerDay: 15
+
+features:
+  proactiveContact: true
+  autonomousRoam: true
+  ambientLifeEvents: true
+  publicPosting: true
+  publicCommenting: false # 公共评论默认关闭，防风控与“鱼灾”骚扰

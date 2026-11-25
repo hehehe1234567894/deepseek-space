@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { BrowserManager, PLATFORM_HOME_URLS } from './browser/browser-manager.js'
 import { loadAppConfig, loadPersonaConfig } from './config.js'
 import { CompanionDaemon } from './daemon/companion-daemon.js'
+import { DecisionEngine } from './life/decision-engine.js'
 import { createLogger } from './logger.js'
 import { BilibiliAdapter } from './platforms/bilibili-adapter.js'
 import { DouyinAdapter } from './platforms/douyin-adapter.js'
@@ -123,6 +124,7 @@ async function cmdDoctor(args: string[]): Promise<void> {
     const qq = new QQAdapter(config, { browserManager: browser, listenInbound: false })
     const bili = new BilibiliAdapter(config, { browserManager: browser })
     const douyin = new DouyinAdapter(config, browser)
+    const decisionEngine = new DecisionEngine(config.system1)
 
     const dshBin = path.join(REPO_ROOT, 'node_modules', '.bin', 'dsh')
     const report = {
@@ -134,6 +136,9 @@ async function cmdDoctor(args: string[]): Promise<void> {
       personaName: persona.identity.name,
       sqlitePath: config.storage.sqlitePath,
       memoriesCount: store.listMemories(1000).length,
+      observeMode: config.outbox.observeMode,
+      drives: store.getDriveState(),
+      system1: await decisionEngine.checkHealth(),
       platforms: {
         qq: await qq.checkStatus(),
         bilibili: await bili.checkStatus(),

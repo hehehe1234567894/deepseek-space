@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type {} from '@deepseek-ai/dsh-system-prompt'
-import { defineTool } from '@deepseek-ai/dsh-tools'
+import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-tools'
 import { BrowserManager } from '../browser/browser-manager.js'
 import { loadAppConfig, loadPersonaConfig } from '../config.js'
@@ -14,7 +14,7 @@ import { DouyinAdapter } from '../platforms/douyin-adapter.js'
 import { QQAdapter } from '../platforms/qq-adapter.js'
 import { SocialHub } from '../platforms/social-hub.js'
 import { LivingStore } from '../storage/living-store.js'
-import type { AppConfig, PlatformId } from '../types.js'
+import type { AppConfig, LifeEventStatus, PlatformId } from '../types.js'
 
 const logger = createLogger('dsh-plugin')
 const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url))
@@ -96,17 +96,34 @@ export function apply(ctx: Context, config: Config): void {
     }
   })
 
+  const isSessionActiveForCompanion = (sessionId?: string): boolean => {
+    if (!appConfig.dsh.onlyBoundSessions) return true
+    if (!sessionId) return false
+    if (appConfig.dsh.boundSessionIds.includes(sessionId)) return true
+    return sessionId === store.getDshSessionId() || sessionId === store.getRoamSessionId()
+  }
+
+  const registerScopedTool = (definition: ToolDefinition) =>
+    ctx.tools.register(definition, {
+      when: ({ agent }) => isSessionActiveForCompanion(agent.session.id),
+    })
+
   // Dynamic living persona prompt section (uses unique section name so it never
   // collides with systemPrompt's root PERSONA_PREFIX_SECTION registration).
   ctx.systemPrompt.section({
     name: 'living-companion:persona',
     order: ctx.systemPrompt.getSectionOrder('DEPLOYMENT_PERSONA_PREFIX') + 10,
     interpolate: false,
-    text: () => personaEngine.buildSystemPrompt(store),
+    text: (assembleCtx) => {
+      const sid = (assembleCtx as { agent?: { session?: { id?: string } } } | undefined)?.agent
+        ?.session?.id
+      if (!isSessionActiveForCompanion(sid)) return ''
+      return personaEngine.buildSystemPrompt(store)
+    },
   })
 
   // 1. Send private message to owner on QQ / Bilibili / Douyin
-  ctx.tools.register(
+  registerScopedTool(
     defineTool({
       name: 'social_send_message',
       description:
@@ -171,7 +188,7 @@ export function apply(ctx: Context, config: Config): void {
   )
 
   // 2. Publish public status/post on Bilibili or QQ QZone
-  ctx.tools.register(
+  registerScopedTool(
     defineTool({
       name: 'social_publish_post',
       description:
@@ -219,7 +236,7 @@ export function apply(ctx: Context, config: Config): void {
   )
 
   // 3. Bilibili roaming & interaction
-  ctx.tools.register(
+  registerScopedTool(
     defineTool({
       name: 'bilibili_roam',
       description:
@@ -331,7 +348,7 @@ export function apply(ctx: Context, config: Config): void {
   )
 
   // 4. Douyin roaming & interaction
-  ctx.tools.register(
+  registerScopedTool(
     defineTool({
       name: 'douyin_roam',
       description:
@@ -438,7 +455,7 @@ export function apply(ctx: Context, config: Config): void {
   )
 
   // 5. QQ QZone roaming
-  ctx.tools.register(
+  registerScopedTool(
     defineTool({
       name: 'qq_qzone_roam',
       description: '逛一逛 QQ空间好友动态，看看最近大家都在发什么日常。',
@@ -474,7 +491,7 @@ export function apply(ctx: Context, config: Config): void {
   )
 
   // 6. Update living mood / energy / activity & record personal experience
-  ctx.tools.register(
+  registerScopedTool(
     defineTool({
       name: 'life_update_state',
       description:
@@ -485,6 +502,15 @@ export function apply(ctx: Context, config: Config): void {
         activity: { type: 'string', description: '此刻正在做什么' },
         experienceTitle: { type: 'string', description: '可选：新生活事件标题' },
         experienceSummary: { type: 'string', description: '可选：新生活事件详细描述' },
+        experienceStatus: {
+          type: 'string',
+          enum: ['planned', 'done', 'skipped'],
+          description: '可选：事件状态（planned=想做、done=已做、skipped=决定不做）',
+        },
+        experienceReason: {
+          type: 'string',
+          description: '可选：为什么想做、做了或决定不做的简短原因',
+        },
       },
       output: {
         schema: {
@@ -511,6 +537,8 @@ export function apply(ctx: Context, config: Config): void {
                 platform: 'offline',
                 title: args.experienceTitle,
                 summary: args.experienceSummary,
+                status: (args.experienceStatus as LifeEventStatus | undefined) ?? 'done',
+                reason: args.experienceReason,
                 moodImpact: args.mood ?? moodState.mood,
               })
             : undefined
@@ -524,7 +552,7 @@ export function apply(ctx: Context, config: Config): void {
   )
 
   // 7. Long-term memory management
-  ctx.tools.register(
+  registerScopedTool(
     defineTool({
       name: 'memory_manage',
       description: '保存、搜索或列出关于主人和你们共同经历的长期记忆。',
@@ -610,7 +638,7 @@ export function apply(ctx: Context, config: Config): void {
   )
 
   // 8. Promises & follow-up scheduling
-  ctx.tools.register(
+  registerScopedTool(
     defineTool({
       name: 'promise_schedule',
       description: '记录或兑现答应过主人的约定/后续提醒（如"今晚十点提醒你早点休息"、"明天在B站发你那个教程"）。',
@@ -648,12 +676,13 @@ export function apply(ctx: Context, config: Config): void {
             promise: { type: 'json' },
             promises: { type: 'json' },
             completed: { type: 'boolean' },
+            dshScheduleId: { type: 'string' },
             error: { type: 'string' },
           },
         },
         render: textRender,
       },
-      async execute(args) {
+      async execute(args, exec) {
         if (args.action === 'create') {
           if (!args.content?.trim() || !args.dueAt?.trim()) {
             return toToolOutput<{ ok: boolean; error?: string }>({
@@ -666,9 +695,47 @@ export function apply(ctx: Context, config: Config): void {
             dueAt: args.dueAt.trim(),
             preferredPlatform: (args.preferredPlatform as PlatformId | undefined) ?? 'qq',
           })
-          return toToolOutput<{ ok: boolean; promise?: JsonVal }>({
+
+          // Optional bridge to official DSH Host Schedule when available and future-dated
+          let dshScheduleId: string | undefined
+          const dshSchedule = (ctx as { get?: (k: string) => unknown }).get?.('schedule') as
+            | {
+                create?: (
+                  req: unknown,
+                  actorSessionId?: string,
+                ) => Promise<{ id?: string }>
+              }
+            | undefined
+          const dueDate = new Date(args.dueAt.trim())
+          if (
+            dshSchedule?.create &&
+            Number.isFinite(dueDate.getTime()) &&
+            dueDate.getTime() > Date.now()
+          ) {
+            const targetSessionId =
+              exec.agent?.session?.id ?? store.getDshSessionId() ?? undefined
+            try {
+              const entry = await dshSchedule.create(
+                {
+                  title: args.content.trim().slice(0, 80),
+                  prompt: `[约定到期提醒 | promiseId=${promise.id}] 你答应过主人：「${args.content.trim()}」。请用 ${promise.preferredPlatform} 调用 social_send_message 兑现，并调用 promise_schedule(action="complete", promiseId="${promise.id}")。`,
+                  timing: { kind: 'at', at: dueDate.toISOString() },
+                  target: targetSessionId
+                    ? { kind: 'session', sessionId: targetSessionId }
+                    : { kind: 'new_once' },
+                },
+                targetSessionId,
+              )
+              if (entry?.id) dshScheduleId = entry.id
+            } catch (err) {
+              logger.warn('Optional DSH schedule bridge skipped', err)
+            }
+          }
+
+          return toToolOutput<{ ok: boolean; promise?: JsonVal; dshScheduleId?: string }>({
             ok: true,
             promise: promise as unknown as JsonVal,
+            ...(dshScheduleId ? { dshScheduleId } : {}),
           })
         }
         if (args.action === 'complete') {
@@ -694,7 +761,7 @@ export function apply(ctx: Context, config: Config): void {
   )
 
   // 9. Query cross-platform roaming & posting history
-  ctx.tools.register(
+  registerScopedTool(
     defineTool({
       name: 'roam_history_query',
       description: '查询最近自己在 B站、抖音、QQ 刷过的内容、发过的动态，以及哪些还没有分享给主人。',

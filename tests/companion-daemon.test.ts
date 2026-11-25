@@ -4,6 +4,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { DeepSeekHarness } from '@deepseek-ai/dsh-sdk-client'
 import { CompanionDaemon } from '../src/daemon/companion-daemon.js'
+import { DecisionEngine } from '../src/life/decision-engine.js'
 
 describe('CompanionDaemon', () => {
   let tmpDir: string | null = null
@@ -97,6 +98,108 @@ describe('CompanionDaemon', () => {
       expect(sentPayloads[1]).toContain('第二条告诉你')
     } finally {
       globalThis.fetch = originalFetch
+      await daemon.stop()
+    }
+  })
+
+  it('uses System 1 to skip idle heartbeats and routes roaming to isolated Worker session', async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-daemon-heartbeat-'))
+    const personaFile = path.join(tmpDir, 'persona.yaml')
+    const configFile = path.join(tmpDir, 'config.yaml')
+    fs.copyFileSync(path.resolve('persona.example.yaml'), personaFile)
+    fs.writeFileSync(
+      configFile,
+      [
+        'persona:',
+        `  file: "${personaFile}"`,
+        'storage:',
+        `  sqlitePath: "${path.join(tmpDir, 'daemon.sqlite')}"`,
+        `  browserProfilesDir: "${path.join(tmpDir, 'profiles')}"`,
+        'owner:',
+        '  name: "主人"',
+        '  channels:',
+        '    qq: "10086"',
+        'platforms:',
+        '  qq:',
+        '    enabled: true',
+        '    onebotWsUrl: ""',
+        '    enableQzoneBrowser: false',
+        'proactive:',
+        '  enabled: true',
+        '  quietHours: [0, 7]',
+      ].join('\n'),
+      'utf8',
+    )
+
+    const sessionRuns: Array<{ id: string; input: string }> = []
+    let counter = 0
+    const makeSession = (id?: string) => {
+      const sid = id ?? `sess-${++counter}`
+      return {
+        id: sid,
+        run: vi.fn(async (input: string) => {
+          sessionRuns.push({ id: sid, input })
+          return {
+            sessionId: sid,
+            finalResponse: '逛了一圈回来',
+            finishReason: 'stop',
+            events: [],
+            notifications: [],
+          }
+        }),
+      }
+    }
+
+    const fakeHarness = {
+      start: vi.fn(async () => undefined),
+      close: vi.fn(async () => undefined),
+      resumeSession: vi.fn(async (id: string) => makeSession(id)),
+      session: vi.fn((id?: string) => makeSession(id)),
+    } as unknown as DeepSeekHarness
+
+    const decisionMock = {
+      evaluateInboundTone: vi.fn(async () => 'casual'),
+      evaluateWakeup: vi
+        .fn()
+        .mockResolvedValueOnce({
+          shouldWakeLlm: false,
+          impulse: 'rest',
+          emotionalTone: 'sleepy',
+          targetPlatform: null,
+          confidence: 0.9,
+          source: 'laya',
+          editedContextPrompt: '',
+        })
+        .mockResolvedValueOnce({
+          shouldWakeLlm: true,
+          impulse: 'roam_bilibili',
+          emotionalTone: 'bored',
+          targetPlatform: 'bilibili',
+          confidence: 0.88,
+          source: 'laya',
+          editedContextPrompt: 'Laya注入：无聊了去B站看看独立游戏',
+        }),
+    } as unknown as DecisionEngine
+
+    const daemon = new CompanionDaemon({
+      configPath: configFile,
+      harnessFactory: () => fakeHarness,
+      decisionEngine: decisionMock,
+      sleep: async () => undefined,
+    })
+
+    try {
+      await daemon.start()
+      // 1st heartbeat -> Laya says rest -> 0 LLM turns
+      await daemon.runHeartbeat(new Date('2026-11-25T06:00:00.000Z'))
+      expect(sessionRuns).toHaveLength(0)
+
+      // 2nd heartbeat -> Laya says roam_bilibili -> runs on isolated Worker session (sess-2), not main (sess-1)
+      await daemon.runHeartbeat(new Date('2026-11-25T07:00:00.000Z'))
+      expect(sessionRuns).toHaveLength(1)
+      expect(sessionRuns[0]?.id).toBe('sess-2')
+      expect(sessionRuns[0]?.input).toContain('roam_bilibili')
+    } finally {
       await daemon.stop()
     }
   })

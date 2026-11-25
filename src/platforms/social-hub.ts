@@ -1,9 +1,11 @@
+import { planDeliverySteps } from '../life/rhythm-engine.js'
 import { createLogger } from '../logger.js'
 import type { LivingStore } from '../storage/living-store.js'
 import type {
   AppConfig,
   OutboundPayload,
   PlatformId,
+  RhythmConfig,
 } from '../types.js'
 import { resolveOwnerUmo } from './umo.js'
 import type {
@@ -20,11 +22,15 @@ const logger = createLogger('social-hub')
 
 export class SocialHub {
   private readonly adapters = new Map<PlatformId, SocialPlatformAdapter>()
+  private readonly sleepFn: (ms: number) => Promise<void>
 
   constructor(
     private readonly config: AppConfig,
     private readonly store: LivingStore,
-  ) {}
+    sleepFn?: (ms: number) => Promise<void>,
+  ) {
+    this.sleepFn = sleepFn ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
+  }
 
   register(adapter: SocialPlatformAdapter): void {
     this.adapters.set(adapter.id, adapter)
@@ -59,6 +65,7 @@ export class SocialHub {
     platform: PlatformId,
     payload: OutboundPayload,
     explicitUmo?: string,
+    opts?: { skipRhythm?: boolean; rhythmOverride?: RhythmConfig },
   ): Promise<SendMessageResult> {
     const adapter = this.adapters.get(platform)
     if (!adapter) {
@@ -82,16 +89,86 @@ export class SocialHub {
       }
     }
 
+    const bodyText = payload.text.replace(/\s*\|\|\|\s*/g, '\n').trim()
     const combinedText = payload.link
-      ? `${payload.text.trim()}\n${payload.link}`.trim()
-      : payload.text.trim()
+      ? `${bodyText}\n${payload.link}`.trim()
+      : bodyText
 
-    const result = await adapter.sendMessage(umo, {
-      ...payload,
-      text: combinedText,
-    })
+    if (this.config.outbox.observeMode) {
+      logger.info(`[OBSERVE] Planned outbound DM on ${platform}`, { umo, preview: combinedText.slice(0, 120) })
+      this.store.recordSocialMessage({
+        platform,
+        umo,
+        direction: 'outbound',
+        senderId: 'self',
+        content: `[OBSERVE] ${combinedText}`,
+        media: payload.imageUrl ? [payload.imageUrl] : [],
+      })
+      return {
+        ok: true,
+        platform,
+        umo,
+        status: 'observed',
+      }
+    }
 
-    if (result.ok) {
+    const effectiveRhythm = opts?.rhythmOverride ?? this.config.rhythm
+    const steps = opts?.skipRhythm
+      ? [{ kind: 'text' as const, content: bodyText }]
+      : planDeliverySteps(payload.text, effectiveRhythm)
+
+    const textBubbles = steps.filter(
+      (s): s is { kind: 'text'; content: string } => s.kind === 'text',
+    )
+
+    if (textBubbles.length <= 1) {
+      const result = await adapter.sendMessage(umo, {
+        ...payload,
+        text: combinedText,
+      })
+      if (result.ok) {
+        this.store.recordSocialMessage({
+          platform,
+          umo,
+          direction: 'outbound',
+          senderId: 'self',
+          content: combinedText,
+          media: payload.imageUrl ? [payload.imageUrl] : [],
+        })
+        this.store.recordContact(platform)
+      }
+      return result
+    }
+
+    let lastResult: SendMessageResult = {
+      ok: false,
+      platform,
+      umo,
+      status: 'error',
+      error: 'No message bubbles generated.',
+    }
+    let bubbleIndex = 0
+    for (const step of steps) {
+      if (step.kind === 'typing') {
+        await adapter.sendTyping?.(umo)
+      } else if (step.kind === 'delay') {
+        await this.sleepFn(step.delayMs)
+      } else if (step.kind === 'text') {
+        const isLast = bubbleIndex === textBubbles.length - 1
+        bubbleIndex++
+        const bubbleText =
+          isLast && payload.link ? `${step.content}\n${payload.link}`.trim() : step.content
+        const res = await adapter.sendMessage(umo, {
+          ...payload,
+          text: bubbleText,
+          imageUrl: isLast ? payload.imageUrl : undefined,
+        })
+        lastResult = res
+        if (!res.ok) return res
+      }
+    }
+
+    if (lastResult.ok) {
       this.store.recordSocialMessage({
         platform,
         umo,
@@ -102,7 +179,7 @@ export class SocialHub {
       })
       this.store.recordContact(platform)
     }
-    return result
+    return lastResult
   }
 
   async publishPost(
@@ -117,6 +194,52 @@ export class SocialHub {
         platform,
         status: 'not_supported',
         error: `Platform ${platform} does not support public posting.`,
+      }
+    }
+
+    if (!this.config.features.publicPosting) {
+      return {
+        ok: false,
+        platform,
+        status: 'not_supported',
+        error: 'Feature features.publicPosting is disabled in config.yaml.',
+      }
+    }
+
+    if (this.config.outbox.observeMode) {
+      logger.info(`[OBSERVE] Planned public post on ${platform}`, { preview: content.slice(0, 120) })
+      this.store.addLifeEvent({
+        kind: 'social_post',
+        platform,
+        title: `[OBSERVE] 计划在 ${platform} 发动态`,
+        summary: content.slice(0, 200),
+        visibility: 'public',
+        sharedWithOwner: false,
+      })
+      this.store.recordRoam({
+        platform,
+        itemId: `observe-post-${Date.now()}`,
+        url: '',
+        title: `[OBSERVE] ${content.slice(0, 50)}`,
+        author: 'self',
+        summary: content,
+        action: 'posted',
+        sharedWithOwner: false,
+      })
+      return {
+        ok: true,
+        platform,
+        status: 'observed',
+      }
+    }
+
+    const todayPosts = this.store.countTodayRoamActions(platform, 'posted')
+    if (todayPosts >= this.config.outbox.dailyLimits.maxPublicPostsPerDay) {
+      return {
+        ok: false,
+        platform,
+        status: 'error',
+        error: `Daily safety limit reached for public posts on ${platform} (${todayPosts}/${this.config.outbox.dailyLimits.maxPublicPostsPerDay}).`,
       }
     }
 
@@ -250,9 +373,54 @@ export class SocialHub {
         error: `Platform ${platform} does not support interaction ${action}.`,
       }
     }
+
+    const mappedAction = mapActionName(action)
+    if (mappedAction === 'commented' && !this.config.features.publicCommenting) {
+      return {
+        ok: false,
+        platform,
+        action,
+        status: 'not_supported',
+        error: 'Feature features.publicCommenting is disabled in config.yaml.',
+      }
+    }
+    if (this.config.outbox.observeMode && (mappedAction === 'commented' || mappedAction === 'liked')) {
+      logger.info(`[OBSERVE] Planned interaction ${action} on ${platform}`, { target, commentText: opts?.commentText })
+      return {
+        ok: true,
+        platform,
+        action,
+        status: 'ok',
+        detail: `[OBSERVE] Planned ${action} on ${target}`,
+      }
+    }
+
+    if (mappedAction === 'commented') {
+      const count = this.store.countTodayRoamActions(platform, 'commented')
+      if (count >= this.config.outbox.dailyLimits.maxPublicCommentsPerDay) {
+        return {
+          ok: false,
+          platform,
+          action,
+          status: 'error',
+          error: `Daily safety limit reached for public comments on ${platform} (${count}/${this.config.outbox.dailyLimits.maxPublicCommentsPerDay}).`,
+        }
+      }
+    } else if (mappedAction === 'liked') {
+      const count = this.store.countTodayRoamActions(platform, 'liked')
+      if (count >= this.config.outbox.dailyLimits.maxLikesPerDay) {
+        return {
+          ok: false,
+          platform,
+          action,
+          status: 'error',
+          error: `Daily safety limit reached for likes on ${platform} (${count}/${this.config.outbox.dailyLimits.maxLikesPerDay}).`,
+        }
+      }
+    }
+
     const result = await adapter.interact(target, action, opts)
     if (result.ok) {
-      const mappedAction = mapActionName(action)
       this.store.recordRoam({
         platform,
         itemId: target,

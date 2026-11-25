@@ -13,6 +13,8 @@ export interface DshSettingsConfig {
   model: string
   dshHome: string
   permissionMode: 'read-only' | 'workspace-write' | 'danger-full-access'
+  onlyBoundSessions: boolean
+  boundSessionIds: string[]
 }
 
 export interface BrowserConfig {
@@ -79,8 +81,23 @@ export interface System1Config {
   fallbackToHeuristic: boolean
 }
 
+export interface DailySafetyLimitsConfig {
+  maxPublicCommentsPerDay: number
+  maxPublicPostsPerDay: number
+  maxLikesPerDay: number
+}
+
 export interface OutboxConfig {
   observeMode: boolean
+  dailyLimits: DailySafetyLimitsConfig
+}
+
+export interface FeaturesConfig {
+  proactiveContact: boolean
+  autonomousRoam: boolean
+  ambientLifeEvents: boolean
+  publicPosting: boolean
+  publicCommenting: boolean
 }
 
 export interface AppConfig {
@@ -107,6 +124,7 @@ export interface AppConfig {
   proactive: ProactiveConfig
   system1: System1Config
   outbox: OutboxConfig
+  features: FeaturesConfig
 }
 
 export interface DailyScheduleSlot {
@@ -210,6 +228,7 @@ export interface DriveState {
   energy: number
   lastTickAt: string
   unansweredOutboundSince: string | null
+  consecutiveIdleWakes: number
 }
 
 export interface ContextOverlay {
@@ -232,12 +251,16 @@ export interface MemoryRecord {
   updatedAt: string
 }
 
+export type LifeEventStatus = 'planned' | 'done' | 'skipped'
+
 export interface LifeEventRecord {
   id: string
   kind: string
   platform: PlatformId | 'offline'
   title: string
   summary: string
+  status: LifeEventStatus
+  reason?: string
   moodImpact: string
   visibility: 'private' | 'public'
   sharedWithOwner: boolean

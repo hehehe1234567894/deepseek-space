@@ -9,6 +9,8 @@ export function createTestConfig(tmpDir: string): AppConfig {
       model: 'deepseek-v4-flash',
       dshHome: path.join(tmpDir, '.dsh-home'),
       permissionMode: 'danger-full-access',
+      onlyBoundSessions: false,
+      boundSessionIds: [],
     },
     persona: {
       file: path.join(tmpDir, 'persona.yaml'),
@@ -69,6 +71,29 @@ export function createTestConfig(tmpDir: string): AppConfig {
       minContactIntervalMinutes: 120,
       roamIntervalMinutes: 45,
       heartbeatTickMinutes: 10,
+    },
+    system1: {
+      provider: 'heuristic',
+      baseUrl: 'http://127.0.0.1:8000',
+      endpointPath: '/v1/systemone',
+      apiKey: '',
+      timeoutMs: 1000,
+      fallbackToHeuristic: true,
+    },
+    outbox: {
+      observeMode: false,
+      dailyLimits: {
+        maxPublicCommentsPerDay: 2,
+        maxPublicPostsPerDay: 2,
+        maxLikesPerDay: 15,
+      },
+    },
+    features: {
+      proactiveContact: true,
+      autonomousRoam: true,
+      ambientLifeEvents: true,
+      publicPosting: true,
+      publicCommenting: true,
     },
   }
 }

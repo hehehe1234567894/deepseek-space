@@ -6,18 +6,31 @@
 
 ## 核心特性
 
-1. **DeepSeek Harness 原生插件底座（可用性优先）**
-   - 通过 `src/dsh-plugin/index.ts` 与 `cordis.patch.yml` 原生挂载到 `dsh`（支持 `dsh web` 与 `dsh --profile sdk`）。
-   - 同时支持 **24/7 Daemon 模式**（通过 `@deepseek-ai/dsh-sdk-client` 驱动持久化会话）和 **Web UI 模式**（直接在 DeepSeek Harness Web 界面对话并触发所有社交工具）。
+1. **System 1（Laya / Jev）+ System 2（DeepSeek Harness）双脑架构**
+   - **本地 System 1（~33ms 零幻觉判断）**：内置本地 **Laya**（兼容 `POST /v1/systemone`）与 **Jev** 接口及启发式自动兜底。后台每轮心跳零 Token 演化五维内驱力（无聊度、孤独度、小情绪/委屈、分享欲、精力），由 Laya 决定是否真正唤醒大模型、决定此刻冲动类型（刷B站、刷抖音、自己发生一件连贯的身边小事、写个人日记、发动态或联系主人），并**动态编辑内心状态提示词注入上下文**。
+   - **Router / Roam Worker 双 Session 隔离**：借鉴 `dsh-superagent-prototype`，日常对话/主动联系留在主 Router 会话，重度网页漫游运行在独立的 `roamSession` Worker 会话中，互不污染上下文。
+   - **原生复用 DSH 时间上下文**：直接依赖 DeepSeek Harness 内置 `@deepseek-ai/dsh-time-context` 感知时间，不在人格提示词中重复硬编码时间。
+   - **Observe Mode（观察模式）**：可在 `config.yaml` 设置 `outbox.observeMode: true`，先只记录计划发送的消息与动态而不真发到外部平台，方便前期审计调性。
 2. **多平台像真人一样漫游与互动（无群聊、无桌面形象）**
-   - **QQ / QQ空间**：通过 OneBot v11（NapCat / Lagrange / LLOneBot）收发一对一私聊（严格过滤群聊），支持多条分片、模拟打字延迟；可选 QQ 官方 Bot v2 与 QQ空间浏览器刷动态/发说说。
-   - **B站（Bilibili）**：混合 Web API + 持久化 Chrome Cookie，支持刷热门/首页推荐/关注动态、搜索视频、查看视频详情与热评、点赞、投币、收藏、发评论、发公开动态与给主人发 B站私信。
+   - **QQ / QQ空间**：通过 OneBot v11（NapCat / Lagrange / LLOneBot）收发一对一私聊（严格过滤群聊），支持多条分片、随情绪变化的打字节奏；可选 QQ 官方 Bot v2 与 QQ空间浏览器刷动态/发说说。
+   - **B站（Bilibili）**：混合 Web API（含 **WBI 签名**）+ 持久化 Chrome Cookie，支持刷热门/首页推荐/关注动态、搜索视频、**读取视频字幕原文与热评**（借鉴 `dsh-bili-scroll`）、点赞、投币、收藏、发评论、发公开动态与给主人发 B站私信。
+   - **防风控与去AI八股护栏**：吸收社区“养鱼/大肥鱼”踩坑经验——心跳采用 `±30%` 随机抖动间隔、每日公开评论/发帖/点赞硬上限（`outbox.dailyLimits`）、连续空醒自动退避（`consecutiveIdleWakes`）、未获回复后主动降频、漫游 Worker 每 20 轮自动换房防止上下文膨胀，以及禁用“哈哈确实/这让我想到”等 AI 八股提示词约束。
    - **抖音（Douyin）**：基于真实 Chrome 持久化 Profile（`playwright-core`），支持刷推荐流、搜短视频、读文案与热评、点赞/收藏/评论以及发抖音私信。遇到登录墙或人机验证会如实提示，不绕过验证码。
 3. **跨平台统一人格与差异化表达**
-   - 全局只维护同一个“灵魂”与 SQLite 状态库（生活作息、心情/精力、长期记忆、待兑现约定、已浏览内容），但通过 `platformEtiquette` 区分每个平台的表达风格：
-     - **QQ**：高频日常碎碎念、短句气泡、QQ空间心情说说
-     - **B站**：聊长视频/UP主/审美感悟、发公开日常动态
-     - **抖音**：把刷到的搞笑/萌宠/探店短视频直接私信推给主人并附带吐槽
+   - 全局只维护同一个“灵魂”与 SQLite 状态库（内驱力、心情/精力、长期记忆、待兑现约定、已浏览内容），通过 `platformEtiquette` 区分每个平台的表达风格。
+
+---
+
+### 可选：启动本地 Laya System-1 服务
+
+如果你本机已部署 Laya（默认监听 `http://127.0.0.1:8000`）：
+
+```bash
+pip install "laya[serve]"
+laya-serve
+```
+
+未启动 Laya 时，`deepseek-space` 会按 `system1.fallbackToHeuristic: true` 自动使用内置五维内驱力启发式判断，仍可正常开箱运行。
 
 ---
 

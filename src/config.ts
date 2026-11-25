@@ -122,6 +122,8 @@ export function loadAppConfig(explicitPath?: string, cwd: string = process.cwd()
   const proactive = data.proactive ?? {}
   const system1 = data.system1 ?? {}
   const outbox = data.outbox ?? {}
+  const dailyLimits = (outbox.dailyLimits as Record<string, unknown> | undefined) ?? {}
+  const features = data.features ?? {}
 
   const quietRaw = Array.isArray(proactive.quietHours) ? proactive.quietHours : [0, 7]
   const quietStart = asNum(quietRaw[0], 0)
@@ -142,6 +144,8 @@ export function loadAppConfig(explicitPath?: string, cwd: string = process.cwd()
         dsh.permissionMode === 'danger-full-access'
           ? dsh.permissionMode
           : 'danger-full-access',
+      onlyBoundSessions: asBool(dsh.onlyBoundSessions, false),
+      boundSessionIds: asStringArray(dsh.boundSessionIds, []),
     },
     persona: {
       file: resolvePersonaFile(asString(persona.file, './persona.example.yaml'), baseDir),
@@ -233,6 +237,18 @@ export function loadAppConfig(explicitPath?: string, cwd: string = process.cwd()
     },
     outbox: {
       observeMode: asBool(outbox.observeMode, false),
+      dailyLimits: {
+        maxPublicCommentsPerDay: Math.max(0, asNum(dailyLimits.maxPublicCommentsPerDay, 2)),
+        maxPublicPostsPerDay: Math.max(0, asNum(dailyLimits.maxPublicPostsPerDay, 2)),
+        maxLikesPerDay: Math.max(0, asNum(dailyLimits.maxLikesPerDay, 15)),
+      },
+    },
+    features: {
+      proactiveContact: asBool(features.proactiveContact, true),
+      autonomousRoam: asBool(features.autonomousRoam, true),
+      ambientLifeEvents: asBool(features.ambientLifeEvents, true),
+      publicPosting: asBool(features.publicPosting, true),
+      publicCommenting: asBool(features.publicCommenting, false),
     },
   }
 }

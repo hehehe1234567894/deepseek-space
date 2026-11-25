@@ -21,6 +21,21 @@ describe('PersonaEngine, RhythmEngine & ProactiveScheduler', () => {
     store = new LivingStore(':memory:')
 
     store.setRelationshipState('acquaintance', 30)
+    store.addLifeEvent({
+      kind: 'daily_experience',
+      platform: 'offline',
+      title: '想买旧书店的绝版画册',
+      summary: '顺路去看看还在不在',
+      status: 'planned',
+    })
+    store.addLifeEvent({
+      kind: 'daily_experience',
+      platform: 'offline',
+      title: '出门散步',
+      summary: '外面突然下大雨改天再去',
+      status: 'skipped',
+      reason: '外面突然下雨了',
+    })
     store.recordRoam({
       platform: 'douyin',
       itemId: '7411223344',
@@ -31,11 +46,28 @@ describe('PersonaEngine, RhythmEngine & ProactiveScheduler', () => {
       action: 'viewed',
     })
 
+    store.setContextOverlay({
+      promptText: '此刻有点想刷 B站，看看独立游戏新动态。',
+      impulse: 'roam_bilibili',
+      emotionalTone: 'bored',
+      source: 'laya',
+      confidence: 0.87,
+      updatedAt: '2026-11-25T06:00:00.000Z',
+      expiresAt: '2026-11-25T07:00:00.000Z',
+    })
+
     const promptFamiliar = engine.buildSystemPrompt(store, new Date('2026-11-25T06:00:00.000Z'))
     expect(promptFamiliar).toContain('林夏')
     expect(promptFamiliar).toContain('杭州小巷里的糖水铺')
     expect(promptFamiliar).toContain('楼下便利店有三花猫')
     expect(promptFamiliar).not.toContain('在筹备个人画册')
+    // Time comes from DSH's @deepseek-ai/dsh-time-context instead of manual prompt injection
+    expect(promptFamiliar).not.toContain('当前当地时间')
+    expect(promptFamiliar).toContain('此刻的内心状态与念头')
+    expect(promptFamiliar).toContain('严禁AI八股文')
+    expect(promptFamiliar).toContain('[想做] 想买旧书店的绝版画册')
+    expect(promptFamiliar).toContain('[决定不做] 出门散步')
+    expect(promptFamiliar).toContain('外面突然下雨了')
     expect(promptFamiliar).toContain('DOUYIN')
 
     store.setRelationshipState('close', 85)
@@ -54,6 +86,13 @@ describe('PersonaEngine, RhythmEngine & ProactiveScheduler', () => {
 
     const urlMsg = '快来看这个视频 https://www.bilibili.com/video/BV1xx411c7mD 太搞笑了吧'
     expect(chunkIntoMessages(urlMsg, 3)).toEqual([urlMsg])
+
+    // Explicit ||| markers and long Chinese clauses (>42 chars) split naturally
+    expect(chunkIntoMessages('刚醒过来|||先去倒杯冰美式', 4)).toEqual(['刚醒过来', '先去倒杯冰美式'])
+    const longSentence =
+      '我刚才在楼下买咖啡的时候遇到那只三花猫了，结果它蹭了我一裤脚猫毛，顺便还偷走了我桌上的小鱼干！'
+    const splitLong = chunkIntoMessages(longSentence, 4)
+    expect(splitLong.length).toBeGreaterThanOrEqual(2)
 
     const steps = planDeliverySteps('好呀。\n等我一下！', {
       mode: 'natural',

@@ -51,9 +51,10 @@ export class PersonaEngine {
   buildSystemPrompt(store: LivingStore, now: Date = new Date()): string {
     const tz = this.config.proactive.timezoneOffset
     const localHour = getLocalHour(now, tz)
-    const localTime = formatLocalDateTime(now, tz)
     const slot = resolveScheduleSlot(this.persona.dailySchedule, localHour)
     const mood = store.getMoodState()
+    const drives = store.getDriveState()
+    const overlay = store.getContextOverlay(now)
     const relation = store.getRelationshipState()
     const stageRank = STAGE_RANK[relation.stage] ?? 2
 
@@ -61,6 +62,7 @@ export class PersonaEngine {
     const pendingPromises = store.listPromises('pending', 6)
     const unsharedRoam = store.listRoamHistory({ unsharedOnly: true, limit: 6 })
     const unsharedLife = store.listUnsharedLifeEvents(5)
+    const recentTimeline = store.listLifeEvents(6)
     const topMemories = store.listMemories(8)
     const recentMsgs = store.listRecentMessages(10)
 
@@ -95,12 +97,20 @@ export class PersonaEngine {
     }
 
     lines.push('')
-    lines.push('## 此刻的时间与个人状态')
-    lines.push(`- 当前当地时间：${localTime}（UTC+${tz}）`)
+    lines.push('## 此刻的个人状态与作息节律')
     if (slot) {
       lines.push(`- 作息时段：${slot.phase}（平时这时候常在：${slot.activity}；基调：${slot.moodHint}）`)
     }
     lines.push(`- 当前情绪：${mood.mood} | 精力：${mood.energy}/100 | 正在做：${mood.activity}`)
+    lines.push(
+      `- 内驱力体感：无聊度 ${drives.boredom}/100 | 孤独度 ${drives.loneliness}/100 | 小情绪/委屈 ${drives.irritation}/100 | 分享欲 ${drives.shareUrge}/100 | 精力 ${drives.energy}/100`,
+    )
+
+    if (overlay && overlay.promptText.trim()) {
+      lines.push('')
+      lines.push('## 此刻的内心状态与念头（System 1 判断注入）')
+      lines.push(overlay.promptText.trim())
+    }
 
     lines.push('')
     lines.push('## 多平台人设分工与表达规范（极其重要）')
@@ -108,6 +118,21 @@ export class PersonaEngine {
     for (const pid of ['qq', 'bilibili', 'douyin'] as const) {
       const et = this.persona.platformEtiquette[pid]
       lines.push(`- **${pid.toUpperCase()}**：定位=${et.role}；语气=${et.tone}；适合场景=${et.suitableFor}`)
+    }
+
+    if (recentTimeline.length > 0) {
+      lines.push('')
+      lines.push('## 今日生活时间线（想做 / 已做 / 决定不做）')
+      const statusLabel: Record<'planned' | 'done' | 'skipped', string> = {
+        planned: '想做',
+        done: '已做',
+        skipped: '决定不做',
+      }
+      for (const evt of recentTimeline) {
+        const tag = statusLabel[evt.status] ?? '已做'
+        const reasonPart = evt.reason ? `（原因：${evt.reason}）` : ''
+        lines.push(`- [${tag}] ${evt.title}：${evt.summary}${reasonPart}`)
+      }
     }
 
     if (unsharedRoam.length > 0 || unsharedLife.length > 0) {
@@ -154,6 +179,9 @@ export class PersonaEngine {
     lines.push('4. 主动联系或跨平台发消息时，优先思考「这件事值不值得发、发在哪个平台最合适、用什么语气发」。如果只是平淡的日常感受，可以发一条 B站动态 或 QQ空间说说（`social_publish_post`），不必每次都直接私聊打扰主人。')
     lines.push('5. 在与主人的 QQ 对话中，如果用户直接发消息来，你的最终文本回复会自动通过 QQ 节奏分条发送给主人；若你同时想在另一个平台（如抖音或B站）私信发视频或发公开动态，请显式调用 `social_send_message` 或 `social_publish_post`。')
     lines.push('6. 遇到值得记住的主人喜好、生活事件或约定，及时用 `memory_manage`、`life_update_state`、`promise_schedule` 持久化记录。')
+    lines.push('7. 你的时间感由底层 DeepSeek Harness 的时间上下文提供；如果你自发经历或编造了一件身边小事，务必与今天已发生的日常事件保持连贯、不要前后矛盾。')
+    lines.push('8. 严禁AI八股文：不要使用“哈哈确实/这让我想到/不得不说/总的来说”等机械过渡语，不要每句话都硬加感叹号或强行升华鸡汤，保持真人聊天里的克制、随意与留白。')
+    lines.push('9. 私聊习惯：绝对不要一次发一大段长篇大论！每句保持 10–35 字的日常口语短句，用换行或 `|||` 分成 2–4 个小气泡发送，像真人在手机上一条条敲过来。')
 
     return lines.join('\n')
   }

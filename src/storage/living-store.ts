@@ -5,6 +5,7 @@ import type {
   ContextOverlay,
   DriveState,
   LifeEventRecord,
+  LifeEventStatus,
   MemoryRecord,
   MessageDirection,
   MoodState,
@@ -30,6 +31,8 @@ export interface NewLifeEventInput {
   platform: PlatformId | 'offline'
   title: string
   summary: string
+  status?: LifeEventStatus
+  reason?: string
   moodImpact?: string
   visibility?: 'private' | 'public'
   sharedWithOwner?: boolean
@@ -92,6 +95,8 @@ export class LivingStore {
         platform TEXT NOT NULL,
         title TEXT NOT NULL,
         summary TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'done',
+        reason TEXT NOT NULL DEFAULT '',
         mood_impact TEXT NOT NULL,
         visibility TEXT NOT NULL,
         shared_with_owner INTEGER NOT NULL DEFAULT 0,
@@ -143,6 +148,18 @@ export class LivingStore {
       CREATE INDEX IF NOT EXISTS idx_messages_created ON social_messages(created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_promises_status_due ON promises(status, due_at ASC);
     `)
+
+    // Safe column migrations for pre-existing SQLite databases
+    for (const stmt of [
+      "ALTER TABLE life_events ADD COLUMN status TEXT NOT NULL DEFAULT 'done'",
+      "ALTER TABLE life_events ADD COLUMN reason TEXT NOT NULL DEFAULT ''",
+    ]) {
+      try {
+        this.db.exec(stmt)
+      } catch {
+        // Column already exists
+      }
+    }
   }
 
   close(): void {
@@ -226,12 +243,14 @@ export class LivingStore {
     const id = input.id ?? `evt-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
     const visibility = input.visibility ?? 'private'
     const sharedWithOwner = input.sharedWithOwner ?? false
+    const status: LifeEventStatus = input.status ?? 'done'
+    const reason = input.reason ?? ''
 
     this.db
       .prepare(
         `INSERT OR REPLACE INTO life_events
-         (id, kind, platform, title, summary, mood_impact, visibility, shared_with_owner, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, kind, platform, title, summary, status, reason, mood_impact, visibility, shared_with_owner, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -239,6 +258,8 @@ export class LivingStore {
         input.platform,
         input.title,
         input.summary,
+        status,
+        reason,
         input.moodImpact ?? 'neutral',
         visibility,
         sharedWithOwner ? 1 : 0,
@@ -251,6 +272,8 @@ export class LivingStore {
       platform: input.platform,
       title: input.title,
       summary: input.summary,
+      status,
+      ...(reason ? { reason } : {}),
       moodImpact: input.moodImpact ?? 'neutral',
       visibility,
       sharedWithOwner,
@@ -328,6 +351,21 @@ export class LivingStore {
       .prepare(`SELECT * FROM roam_history ${where} ORDER BY id DESC LIMIT ?`)
       .all(...params) as Array<Record<string, unknown>>
     return rows.map(mapRoamRow)
+  }
+
+  countTodayRoamActions(
+    platform: PlatformId,
+    action: RoamHistoryRecord['action'],
+    now: Date = new Date(),
+  ): number {
+    const startOfDay = new Date(now)
+    startOfDay.setUTCHours(0, 0, 0, 0)
+    const row = this.db
+      .prepare(
+        'SELECT COUNT(*) AS cnt FROM roam_history WHERE platform = ? AND action = ? AND created_at >= ?',
+      )
+      .get(platform, action, startOfDay.toISOString()) as { cnt?: number } | undefined
+    return Number(row?.cnt ?? 0)
   }
 
   markRoamItemsSharedByText(text: string): void {
@@ -568,16 +606,32 @@ export class LivingStore {
     this.setJson('roam_session', { sessionId })
   }
 
+  getRoamSessionTurns(): number {
+    return this.getJson<{ turns: number }>('roam_session_turns', { turns: 0 }).turns
+  }
+
+  incrementRoamSessionTurns(): number {
+    const next = this.getRoamSessionTurns() + 1
+    this.setJson('roam_session_turns', { turns: next })
+    return next
+  }
+
+  resetRoamSessionTurns(): void {
+    this.setJson('roam_session_turns', { turns: 0 })
+  }
+
   getDriveState(): DriveState {
-    return this.getJson<DriveState>('drive_state', {
-      boredom: 30,
-      loneliness: 25,
-      irritation: 0,
-      shareUrge: 15,
-      energy: 80,
-      lastTickAt: new Date().toISOString(),
-      unansweredOutboundSince: null,
-    })
+    const stored = this.getJson<Partial<DriveState>>('drive_state', {})
+    return {
+      boredom: stored.boredom ?? 30,
+      loneliness: stored.loneliness ?? 25,
+      irritation: stored.irritation ?? 0,
+      shareUrge: stored.shareUrge ?? 15,
+      energy: stored.energy ?? 80,
+      lastTickAt: stored.lastTickAt ?? new Date().toISOString(),
+      unansweredOutboundSince: stored.unansweredOutboundSince ?? null,
+      consecutiveIdleWakes: stored.consecutiveIdleWakes ?? 0,
+    }
   }
 
   setDriveState(next: DriveState): DriveState {
@@ -612,12 +666,18 @@ function mapMemoryRow(row: Record<string, unknown>): MemoryRecord {
 }
 
 function mapLifeEventRow(row: Record<string, unknown>): LifeEventRecord {
+  const rawStatus = String(row.status ?? 'done')
+  const status: LifeEventStatus =
+    rawStatus === 'planned' || rawStatus === 'skipped' ? rawStatus : 'done'
+  const reason = row.reason ? String(row.reason) : ''
   return {
     id: String(row.id),
     kind: String(row.kind),
     platform: String(row.platform) as LifeEventRecord['platform'],
     title: String(row.title),
     summary: String(row.summary),
+    status,
+    ...(reason ? { reason } : {}),
     moodImpact: String(row.mood_impact),
     visibility: row.visibility === 'public' ? 'public' : 'private',
     sharedWithOwner: Number(row.shared_with_owner) === 1,

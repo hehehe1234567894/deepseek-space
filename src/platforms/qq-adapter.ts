@@ -514,9 +514,12 @@ export function parseOneBotMessage(
       } else if (item.type === 'image') {
         const url = item.data?.url ?? item.data?.file
         if (typeof url === 'string' && url) imageUrls.push(url)
+      } else if (item.type === 'json') {
+        const cardText = extractOneBotJsonCard(item.data?.data)
+        if (cardText) textParts.push(cardText)
       }
     }
-    return { text: textParts.join('').trim(), imageUrls }
+    return { text: textParts.join(' ').replace(/\s+/g, ' ').trim(), imageUrls }
   }
 
   const rawText = typeof message === 'string' ? message : rawFallback
@@ -527,4 +530,32 @@ export function parseOneBotMessage(
   }
   const stripped = rawText.replace(/\[CQ:[^\]]+\]/g, '').trim()
   return { text: stripped, imageUrls }
+}
+
+function extractOneBotJsonCard(raw: unknown): string | null {
+  let obj: Record<string, unknown> | null = null
+  if (typeof raw === 'string') {
+    try {
+      obj = JSON.parse(raw) as Record<string, unknown>
+    } catch {
+      return null
+    }
+  } else if (raw && typeof raw === 'object') {
+    obj = raw as Record<string, unknown>
+  }
+  if (!obj) return null
+
+  const meta = (obj.meta as Record<string, Record<string, unknown>> | undefined) ?? {}
+  const detail = meta.detail_1 ?? meta.news ?? {}
+  const title =
+    (typeof detail.desc === 'string' && detail.desc) ||
+    (typeof detail.title === 'string' && detail.title) ||
+    (typeof obj.prompt === 'string' && obj.prompt) ||
+    ''
+  const url =
+    (typeof detail.qqdocurl === 'string' && detail.qqdocurl) ||
+    (typeof detail.jumpUrl === 'string' && detail.jumpUrl) ||
+    ''
+  const summary = [title.trim(), url.trim()].filter(Boolean).join(' ')
+  return summary ? `[分享卡片] ${summary}` : null
 }

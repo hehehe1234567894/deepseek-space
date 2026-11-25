@@ -1,9 +1,9 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import type { ToolDefinition, ToolRegistrationOptions } from '@deepseek-ai/dsh-tools'
 import * as plugin from '../src/dsh-plugin/index.js'
 
 describe('DeepSeek Harness living-companion plugin', () => {
@@ -148,5 +148,90 @@ describe('DeepSeek Harness living-companion plugin', () => {
     } finally {
       process.stdout.write = originalWrite
     }
+  })
+
+  it('gates tools/prompt to bound sessions when onlyBoundSessions is true and bridges to DSH schedule', async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-plugin-scoped-'))
+    const personaFile = path.join(tmpDir, 'persona.yaml')
+    const configFile = path.join(tmpDir, 'config.yaml')
+    fs.copyFileSync(path.resolve('persona.example.yaml'), personaFile)
+    fs.writeFileSync(
+      configFile,
+      [
+        'dsh:',
+        '  onlyBoundSessions: true',
+        '  boundSessionIds: ["bound-session-1"]',
+        'persona:',
+        `  file: "${personaFile}"`,
+        'storage:',
+        `  sqlitePath: "${path.join(tmpDir, 'scoped.sqlite')}"`,
+        `  browserProfilesDir: "${path.join(tmpDir, 'profiles')}"`,
+      ].join('\n'),
+      'utf8',
+    )
+
+    const registered: Array<{ def: ToolDefinition; opts?: ToolRegistrationOptions }> = []
+    const sections: Array<{ text: string | ((ctx: unknown) => string) }> = []
+    const scheduleCreateSpy = vi.fn(async () => ({ id: 'sched-999' }))
+
+    const rootCtx = new Context()
+    rootCtx.provide('tools', {
+      register(def: ToolDefinition, opts?: ToolRegistrationOptions) {
+        registered.push({ def, opts })
+        return () => undefined
+      },
+    } as never)
+    rootCtx.provide('systemPrompt', {
+      section(sec: { text: string | ((ctx: unknown) => string) }) {
+        sections.push(sec)
+        return () => undefined
+      },
+      getSectionOrder() {
+        return 0
+      },
+    } as never)
+    rootCtx.provide('schedule', {
+      create: scheduleCreateSpy,
+    } as never)
+
+    const fiber = rootCtx.plugin(plugin, { configPath: configFile })
+    await new Promise((r) => setTimeout(r, 50))
+
+    // Prompt section renders empty for unbound sessions, full prompt for bound sessions
+    const renderSec = sections[0]!.text as (ctx: unknown) => string
+    expect(renderSec({ agent: { session: { id: 'ordinary-session' } } })).toBe('')
+    expect(renderSec({ agent: { session: { id: 'bound-session-1' } } })).toContain('林夏')
+
+    // Tool `when` guard keeps ordinary sessions completely clean
+    const firstTool = registered[0]!
+    expect(
+      firstTool.opts?.when?.({
+        agent: { session: { id: 'ordinary-session' } },
+      } as never),
+    ).toBe(false)
+    expect(
+      firstTool.opts?.when?.({
+        agent: { session: { id: 'bound-session-1' } },
+      } as never),
+    ).toBe(true)
+
+    // Creating a future promise bridges cleanly into ctx.schedule.create
+    const promiseTool = registered.find((r) => r.def.name === 'promise_schedule')!.def
+    const futureIso = new Date(Date.now() + 3_600_000).toISOString()
+    const out = (await promiseTool.execute(
+      {
+        action: 'create',
+        content: '明晚九点提醒喝水',
+        dueAt: futureIso,
+        preferredPlatform: 'qq',
+      },
+      { agent: { session: { id: 'bound-session-1' } } } as never,
+    )) as { ok: boolean; dshScheduleId?: string }
+
+    expect(out.ok).toBe(true)
+    expect(out.dshScheduleId).toBe('sched-999')
+    expect(scheduleCreateSpy).toHaveBeenCalledTimes(1)
+
+    await fiber.dispose()
   })
 })

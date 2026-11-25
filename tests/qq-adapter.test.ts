@@ -22,6 +22,28 @@ describe('QQAdapter', () => {
       text: '快看这个  哈哈',
       imageUrls: ['https://img.example/b.png'],
     })
+
+    expect(
+      parseOneBotMessage([
+        {
+          type: 'json',
+          data: {
+            data: JSON.stringify({
+              prompt: '[QQ小程序]哔哩哔哩',
+              meta: {
+                detail_1: {
+                  desc: '超好玩的独立游戏实况',
+                  qqdocurl: 'https://www.bilibili.com/video/BV1xx411c7mD',
+                },
+              },
+            }),
+          },
+        },
+      ]),
+    ).toEqual({
+      text: '[分享卡片] 超好玩的独立游戏实况 https://www.bilibili.com/video/BV1xx411c7mD',
+      imageUrls: [],
+    })
   })
 
   it('strictly accepts private messages from owner and ignores group chats', async () => {

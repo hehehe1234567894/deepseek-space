@@ -3,15 +3,30 @@ import { fileURLToPath } from 'node:url'
 import { DeepSeekHarness, type HarnessSession, type RunResult } from '@deepseek-ai/dsh-sdk-client'
 import { BrowserManager } from '../browser/browser-manager.js'
 import { loadAppConfig, loadPersonaConfig } from '../config.js'
-import { shouldProactivelyContact, shouldRoamNow } from '../life/proactive-scheduler.js'
-import { planDeliverySteps } from '../life/rhythm-engine.js'
+import { DecisionEngine } from '../life/decision-engine.js'
+import {
+  applyImpulseCompletionEffect,
+  applyOwnerMessageEffect,
+  evolveDrives,
+} from '../life/drive-engine.js'
+import {
+  isInQuietHours,
+  shouldProactivelyContact,
+  shouldRoamNow,
+} from '../life/proactive-scheduler.js'
 import { createLogger } from '../logger.js'
 import { BilibiliAdapter } from '../platforms/bilibili-adapter.js'
 import { DouyinAdapter } from '../platforms/douyin-adapter.js'
 import { QQAdapter } from '../platforms/qq-adapter.js'
 import { SocialHub } from '../platforms/social-hub.js'
 import { LivingStore } from '../storage/living-store.js'
-import type { AppConfig, InboundSocialEvent, PersonaConfig, PlatformId } from '../types.js'
+import type {
+  AppConfig,
+  InboundSocialEvent,
+  PersonaConfig,
+  PlatformId,
+  RhythmConfig,
+} from '../types.js'
 
 const logger = createLogger('daemon')
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url))
@@ -34,6 +49,7 @@ const SAFE_COMPANION_TOOLS = new Set([
   'schedule_view',
   'schedule_edit',
   'read',
+  'write',
   'glob',
   'grep',
 ])
@@ -42,6 +58,7 @@ export interface CompanionDaemonDeps {
   configPath?: string
   patchPath?: string
   harnessFactory?: (config: AppConfig, patchPath: string) => DeepSeekHarness
+  decisionEngine?: DecisionEngine
   sleep?: (ms: number) => Promise<void>
 }
 
@@ -54,9 +71,11 @@ export class CompanionDaemon {
   private readonly hub: SocialHub
   private readonly qqAdapter: QQAdapter
   private readonly harness: DeepSeekHarness
+  private readonly decisionEngine: DecisionEngine
   private readonly sleepFn: (ms: number) => Promise<void>
 
   private session: HarnessSession | null = null
+  private roamSession: HarnessSession | null = null
   private turnQueue: Promise<void> = Promise.resolve()
   private heartbeatTimer: NodeJS.Timeout | null = null
   private running = false
@@ -70,7 +89,8 @@ export class CompanionDaemon {
       this.config.storage.browserProfilesDir,
       this.config.browser,
     )
-    this.hub = new SocialHub(this.config, this.store)
+    this.sleepFn = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
+    this.hub = new SocialHub(this.config, this.store, this.sleepFn)
     this.qqAdapter = new QQAdapter(this.config, {
       browserManager: this.browserManager,
       listenInbound: true,
@@ -88,7 +108,7 @@ export class CompanionDaemon {
       this.hub.register(new DouyinAdapter(this.config, this.browserManager))
     }
 
-    this.sleepFn = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
+    this.decisionEngine = deps.decisionEngine ?? new DecisionEngine(this.config.system1)
     this.harness = deps.harnessFactory
       ? deps.harnessFactory(this.config, this.patchPath)
       : this.createDefaultHarness()
@@ -136,30 +156,43 @@ export class CompanionDaemon {
       persona: this.persona.identity.name,
       provider: this.config.dsh.provider,
       model: this.config.dsh.model,
+      system1: this.config.system1.provider,
+      observeMode: this.config.outbox.observeMode,
       patchPath: this.patchPath,
     })
 
     await this.harness.start()
-    await this.ensureSession()
+    await this.ensureSession('main')
 
     await this.hub.startAll(async (event) => {
       await this.enqueueTurn(() => this.handleInboundEvent(event))
     })
 
     if (this.config.proactive.enabled) {
-      const intervalMs = this.config.proactive.heartbeatTickMinutes * 60_000
-      this.heartbeatTimer = setInterval(() => {
-        void this.enqueueTurn(() => this.runHeartbeat())
-      }, intervalMs)
-      logger.info(`Autonomous heartbeat enabled every ${this.config.proactive.heartbeatTickMinutes} min`)
+      this.scheduleNextHeartbeat()
+      logger.info(
+        `Autonomous jittered heartbeat enabled (~${this.config.proactive.heartbeatTickMinutes} min ±30%)`,
+      )
     }
+  }
+
+  private scheduleNextHeartbeat(): void {
+    if (!this.running || !this.config.proactive.enabled) return
+    const baseMs = this.config.proactive.heartbeatTickMinutes * 60_000
+    const jitterFactor = 0.7 + Math.random() * 0.6 // 0.7x - 1.3x to avoid fixed robotic cadence
+    const delayMs = Math.max(5_000, Math.round(baseMs * jitterFactor))
+    this.heartbeatTimer = setTimeout(() => {
+      void this.enqueueTurn(() => this.runHeartbeat()).finally(() => {
+        this.scheduleNextHeartbeat()
+      })
+    }, delayMs)
   }
 
   async stop(): Promise<void> {
     if (!this.running) return
     this.running = false
     if (this.heartbeatTimer) {
-      clearInterval(this.heartbeatTimer)
+      clearTimeout(this.heartbeatTimer)
       this.heartbeatTimer = null
     }
     await this.hub.stopAll()
@@ -171,7 +204,34 @@ export class CompanionDaemon {
     logger.info('Companion daemon stopped cleanly.')
   }
 
-  private async ensureSession(): Promise<HarnessSession> {
+  private async ensureSession(kind: 'main' | 'roam' = 'main'): Promise<HarnessSession> {
+    // Rotate roam worker every 20 turns so browsing context stays lean
+    if (kind === 'roam' && this.store.getRoamSessionTurns() >= 20) {
+      logger.info('Rotating DSH roam worker session after 20 turns to avoid context bloat')
+      this.roamSession = null
+      this.store.setRoamSessionId(null)
+      this.store.resetRoamSessionTurns()
+    }
+
+    if (kind === 'roam') {
+      if (this.roamSession) return this.roamSession
+      const savedRoamId = this.store.getRoamSessionId()
+      if (savedRoamId) {
+        try {
+          this.roamSession = await this.harness.resumeSession(savedRoamId)
+          logger.info(`Resumed persisted DSH roam worker session: ${savedRoamId}`)
+          return this.roamSession
+        } catch (err) {
+          logger.warn(`Failed to resume roam session ${savedRoamId}, creating fresh worker`, err)
+        }
+      }
+      const fresh = this.harness.session()
+      this.store.setRoamSessionId(fresh.id)
+      this.roamSession = fresh
+      logger.info(`Created new DSH roam worker session: ${fresh.id}`)
+      return fresh
+    }
+
     if (this.session) return this.session
     const savedId = this.store.getDshSessionId()
     if (savedId) {
@@ -203,11 +263,18 @@ export class CompanionDaemon {
     return next
   }
 
-  private async runAgentTurn(prompt: string): Promise<RunResult> {
-    const session = await this.ensureSession()
+  private async runAgentTurn(
+    prompt: string,
+    sessionKind: 'main' | 'roam' = 'main',
+  ): Promise<RunResult> {
+    const session = await this.ensureSession(sessionKind)
     const result = await session.run(prompt)
-    if (result.sessionId && result.sessionId !== this.store.getDshSessionId()) {
-      this.store.setDshSessionId(result.sessionId)
+    if (sessionKind === 'main') {
+      if (result.sessionId && result.sessionId !== this.store.getDshSessionId()) {
+        this.store.setDshSessionId(result.sessionId)
+      }
+    } else if (result.sessionId && result.sessionId !== this.store.getRoamSessionId()) {
+      this.store.setRoamSessionId(result.sessionId)
     }
     return result
   }
@@ -217,6 +284,30 @@ export class CompanionDaemon {
       umo: event.umo,
       preview: event.text.slice(0, 80),
     })
+
+    const recentContext = this.store
+      .listRecentMessages(4, event.platform)
+      .map((m) => `${m.direction}: ${m.content}`)
+      .join('\n')
+
+    const ownerTone = await this.decisionEngine.evaluateInboundTone(event.text, recentContext)
+    const now = new Date()
+    const nextDrives = applyOwnerMessageEffect(this.store.getDriveState(), ownerTone, now)
+    this.store.setDriveState(nextDrives)
+
+    if (nextDrives.irritation >= 50) {
+      this.store.setContextOverlay({
+        promptText: `刚才主人的语气有点敷衍（小情绪 ${nextDrives.irritation}/100），你心里还有一点点小别扭，回复时别直接吵架，语气自然地稍微短一点、带一点真实小脾气。`,
+        impulse: 'contact_owner',
+        emotionalTone: 'slightly_annoyed',
+        source: this.config.system1.provider,
+        confidence: 0.8,
+        updatedAt: now.toISOString(),
+        expiresAt: new Date(now.getTime() + 20 * 60_000).toISOString(),
+      })
+    } else {
+      this.store.setContextOverlay(null)
+    }
 
     this.store.recordSocialMessage({
       platform: event.platform,
@@ -241,13 +332,17 @@ export class CompanionDaemon {
       '- 如需去 B站/抖音搜或确认资料、记住重要信息、定个约定，或同时在另一个平台发视频/发动态，直接调用相应工具。',
     ]
 
-    const result = await this.runAgentTurn(promptLines.join('\n'))
+    const result = await this.runAgentTurn(promptLines.join('\n'), 'main')
     const afterContactAt = this.store.getProactiveState().lastContactByPlatform[event.platform]
     const sentDirectlyViaTool = afterContactAt !== undefined && afterContactAt !== beforeContactAt
 
     const replyText = result.finalResponse.trim()
     if (replyText && !sentDirectlyViaTool) {
-      await this.deliverWithRhythm(event.platform, event.umo, replyText)
+      const effectiveRhythm: RhythmConfig =
+        nextDrives.irritation >= 55
+          ? { ...this.config.rhythm, mode: 'slow', allowMultiMessage: false }
+          : this.config.rhythm
+      await this.deliverWithRhythm(event.platform, event.umo, replyText, effectiveRhythm)
     }
   }
 
@@ -255,102 +350,152 @@ export class CompanionDaemon {
     platform: PlatformId,
     umo: string,
     text: string,
+    rhythmConfig: RhythmConfig = this.config.rhythm,
   ): Promise<void> {
-    const adapter = this.hub.getAdapter(platform)
-    const steps = planDeliverySteps(text, this.config.rhythm)
-    for (const step of steps) {
-      if (!this.running) break
-      if (step.kind === 'typing') {
-        await adapter?.sendTyping?.(umo)
-      } else if (step.kind === 'delay') {
-        await this.sleepFn(step.delayMs)
-      } else if (step.kind === 'text') {
-        await this.hub.sendToOwner(platform, { text: step.content }, umo)
-      }
-    }
+    if (!this.running) return
+    await this.hub.sendToOwner(platform, { text }, umo, { rhythmOverride: rhythmConfig })
   }
 
   async runHeartbeat(now: Date = new Date()): Promise<void> {
     if (!this.running) return
 
-    // 1. Check due promises first
+    const proactiveState = this.store.getProactiveState()
+    const unsharedRoam = this.store.listRoamHistory({ unsharedOnly: true, limit: 10 })
+    const unsharedEvents = this.store.listUnsharedLifeEvents(10)
+    const recentEvents = this.store.listLifeEvents(6)
     const duePromises = this.store.listDuePromises(now.toISOString())
-    if (duePromises.length > 0) {
-      const list = duePromises
-        .map((p) => `- ID=${p.id} | 约定="${p.content}" | 偏好平台=${p.preferredPlatform}`)
-        .join('\n')
-      logger.info(`Waking agent to fulfill ${duePromises.length} due promise(s)`)
-      await this.runAgentTurn(
-        [
-          '[内部触发：有到点的主人约定需要兑现]',
-          list,
-          '请根据约定内容，选择最合适的平台调用 `social_send_message` 兑现（不要忘了调用 `promise_schedule(action="complete", promiseId=...)` 标记完成）。',
-        ].join('\n'),
-      )
+
+    // 1. Zero-token homeostatic drive evolution
+    const evolvedDrives = evolveDrives(this.store.getDriveState(), {
+      now,
+      timezoneOffset: this.config.proactive.timezoneOffset,
+      quietHours: this.config.proactive.quietHours,
+      proactiveState,
+      unsharedCount: unsharedRoam.length + unsharedEvents.length,
+    })
+    this.store.setDriveState(evolvedDrives)
+
+    const inQuietHours = isInQuietHours(
+      now,
+      this.config.proactive.timezoneOffset,
+      this.config.proactive.quietHours,
+    )
+    const contactGate = shouldProactivelyContact(proactiveState, now, this.config.proactive)
+    const roamGate = shouldRoamNow(proactiveState, now, this.config.proactive)
+
+    const enabledPlatforms: PlatformId[] = []
+    if (this.config.platforms.bilibili.enabled) enabledPlatforms.push('bilibili')
+    if (this.config.platforms.douyin.enabled) enabledPlatforms.push('douyin')
+    if (this.config.platforms.qq.enabled && this.config.platforms.qq.enableQzoneBrowser) {
+      enabledPlatforms.push('qq')
+    }
+
+    const suggestedInterest = this.pickRotatingInterest(enabledPlatforms, proactiveState.lastRoamPlatform)
+
+    // 2. Ask System 1 (Laya / Jev / Heuristic) whether to wake LLM and how to steer context
+    const decision = await this.decisionEngine.evaluateWakeup({
+      drives: evolvedDrives,
+      proactiveState,
+      duePromisesCount: duePromises.length,
+      unsharedRoamCount: unsharedRoam.length,
+      unsharedLifeCount: unsharedEvents.length,
+      recentLifeTitles: recentEvents.map((e) => e.title),
+      inQuietHours,
+      canContactOwner: this.config.features.proactiveContact && contactGate.allowed,
+      canRoam: this.config.features.autonomousRoam && roamGate.allowed && enabledPlatforms.length > 0,
+      enabledPlatforms,
+      suggestedInterest,
+    })
+
+    if (
+      !decision.shouldWakeLlm ||
+      (decision.impulse === 'ambient_life_event' && !this.config.features.ambientLifeEvents)
+    ) {
+      logger.debug('System 1 decided to keep resting (0 LLM tokens spent)', {
+        drives: evolvedDrives,
+        tone: decision.emotionalTone,
+      })
       return
     }
 
-    const proactiveState = this.store.getProactiveState()
+    // 3. Inject Laya-edited inner state prompt into SQLite so dsh-plugin renders it dynamically
+    this.store.setContextOverlay({
+      promptText: decision.editedContextPrompt,
+      impulse: decision.impulse,
+      emotionalTone: decision.emotionalTone,
+      source: decision.source,
+      confidence: decision.confidence,
+      updatedAt: now.toISOString(),
+      expiresAt: new Date(now.getTime() + 30 * 60_000).toISOString(),
+    })
 
-    // 2. Check autonomous roaming gate
-    const roamGate = shouldRoamNow(proactiveState, now, this.config.proactive)
-    if (roamGate.allowed) {
-      const candidatePlatforms: PlatformId[] = []
-      if (this.config.platforms.bilibili.enabled) candidatePlatforms.push('bilibili')
-      if (this.config.platforms.douyin.enabled) candidatePlatforms.push('douyin')
-      if (this.config.platforms.qq.enabled && this.config.platforms.qq.enableQzoneBrowser) {
-        candidatePlatforms.push('qq')
-      }
+    const isRoamImpulse =
+      decision.impulse === 'roam_bilibili' ||
+      decision.impulse === 'roam_douyin' ||
+      decision.impulse === 'roam_qzone'
 
-      if (candidatePlatforms.length > 0) {
-        // Prefer rotating away from last platform
-        const nextPlatform =
-          candidatePlatforms.find((p) => p !== proactiveState.lastRoamPlatform) ??
-          candidatePlatforms[0]!
-        const contactGate = shouldProactivelyContact(proactiveState, now, this.config.proactive)
+    const sessionKind: 'main' | 'roam' = isRoamImpulse ? 'roam' : 'main'
+    const beforeContactAt = this.store.getProactiveState().lastContactAt
+    const beforeRoamCount = this.store.listRoamHistory({ limit: 200 }).length
+    const beforeLifeCount = this.store.listLifeEvents(200).length
+    const beforeMsgCount = this.store.listRecentMessages(200).length
 
-        logger.info(`Autonomous roaming heartbeat on ${nextPlatform}`, {
-          canContactOwner: contactGate.allowed,
-        })
+    logger.info(`System 1 (${decision.source}) woke ${sessionKind} session`, {
+      impulse: decision.impulse,
+      tone: decision.emotionalTone,
+      confidence: decision.confidence,
+      targetPlatform: decision.targetPlatform,
+    })
 
-        const interests =
-          nextPlatform === 'bilibili'
-            ? this.config.platforms.bilibili.defaultInterests
-            : nextPlatform === 'douyin'
-              ? this.config.platforms.douyin.defaultInterests
-              : ['好友日常']
+    const triggerPrompt =
+      decision.impulse === 'fulfill_promise'
+        ? [
+            '[内部唤醒：有到点的约定需要兑现]',
+            ...duePromises.map((p) => `- ID=${p.id} | 约定="${p.content}" | 偏好平台=${p.preferredPlatform}`),
+            '请按 System 1 注入的当前内心状态完成约定并标记 `promise_schedule(action="complete")`。',
+          ].join('\n')
+        : `[内部自主唤醒 | 驱动意图=${decision.impulse}] 请结合系统提示词中「此刻的内心状态与念头」自然行动。`
 
-        await this.runAgentTurn(
-          [
-            `[内部触发：自主社交漫游时间，这次你打开了 ${nextPlatform.toUpperCase()}]`,
-            `你平常喜欢的方向：${interests.join('、')}。`,
-            '请像一个真实的年轻人一样自在逛逛：',
-            '1. 调用对应漫游工具（`bilibili_roam` / `douyin_roam` / `qq_qzone_roam`）刷一刷推荐或搜感兴趣的话题，挑一两个感兴趣的点进去看看详情和评论；遇到真实喜欢的可以顺手点赞/收藏/评论。',
-            '2. 用 `life_update_state` 更新一下你此刻的心情和在做的事；如果你刷到了特别有感触的事，也可以顺手发一条 `social_publish_post`（B站动态或QQ空间说说）。',
-            contactGate.allowed
-              ? '3. 目前不在静默时段且距上次联系已足够久：如果你真的刷到了很想分享给主人的视频或搞笑内容，可以根据调性选择在 QQ、B站私信 或 抖音私信 里调用 `social_send_message` 发给主人（不要硬找话题，觉得没必要也可以只更新状态不打扰）。'
-              : `3. 目前处于 ${contactGate.reason} 阶段，这次只自己漫游记录，不要发私信打扰主人。`,
-          ].join('\n'),
-        )
-        return
-      }
+    await this.runAgentTurn(triggerPrompt, sessionKind)
+    if (sessionKind === 'roam') {
+      this.store.incrementRoamSessionTurns()
     }
 
-    // 3. If roaming is on cooldown but proactive contact is ready & unshared items exist
-    const contactGate = shouldProactivelyContact(proactiveState, now, this.config.proactive)
-    if (contactGate.allowed) {
-      const unshared = this.store.listRoamHistory({ unsharedOnly: true, limit: 3 })
-      const unsharedEvents = this.store.listUnsharedLifeEvents(2)
-      if (unshared.length > 0 || unsharedEvents.length > 0) {
-        logger.info('Autonomous proactive contact check triggered')
-        await this.runAgentTurn(
-          [
-            '[内部触发：自主决定是否主动联系主人]',
-            '你刚才或不久前有一些还没跟主人提过的新发现/生活动态（见系统提示词）。',
-            '如果觉得自然且有分享欲，可以挑一个最合适的平台调用 `social_send_message` 跟主人聊一两句（比如把抖音短视频直接发在抖音私信，B站长视频发在B站或QQ私聊）；如果觉得不急着打扰也可以跳过。',
-          ].join('\n'),
-        )
-      }
+    const afterContactAt = this.store.getProactiveState().lastContactAt
+    const sentOutbound = afterContactAt !== null && afterContactAt !== beforeContactAt
+    const producedRealWork =
+      sentOutbound ||
+      this.store.listRoamHistory({ limit: 200 }).length > beforeRoamCount ||
+      this.store.listLifeEvents(200).length > beforeLifeCount ||
+      this.store.listRecentMessages(200).length > beforeMsgCount
+
+    const updatedDrives = applyImpulseCompletionEffect(
+      evolvedDrives,
+      decision.impulse,
+      now,
+      producedRealWork,
+    )
+    if (sentOutbound) {
+      updatedDrives.unansweredOutboundSince = now.toISOString()
     }
+    this.store.setDriveState(updatedDrives)
+  }
+
+  private pickRotatingInterest(
+    enabledPlatforms: PlatformId[],
+    lastPlatform: PlatformId | null,
+  ): string | undefined {
+    const next =
+      enabledPlatforms.find((p) => p !== lastPlatform) ?? enabledPlatforms[0]
+    if (!next) return undefined
+    const list =
+      next === 'bilibili'
+        ? this.config.platforms.bilibili.defaultInterests
+        : next === 'douyin'
+          ? this.config.platforms.douyin.defaultInterests
+          : []
+    if (list.length === 0) return undefined
+    const historyCount = this.store.listRoamHistory({ platform: next, limit: 100 }).length
+    return list[historyCount % list.length]
   }
 }
