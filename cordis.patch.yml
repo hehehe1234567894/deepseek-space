@@ -1,0 +1,10 @@
+- id: system-prompt
+  config:
+    includeHarnessIdentity: false
+    personaPrefix: ''
+
+- insert:
+    - id: living-companion
+      name: './dist/dsh-plugin/index.js'
+      config:
+        configPath: './config.yaml'

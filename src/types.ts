@@ -1,0 +1,253 @@
+export type PlatformId = 'qq' | 'bilibili' | 'douyin'
+
+export type ChatType = 'private' | 'feed' | 'post'
+
+export type RelationshipStage = 'stranger' | 'acquaintance' | 'familiar' | 'close' | 'deep'
+
+export type RhythmMode = 'instant' | 'natural' | 'slow'
+
+export type MessageDirection = 'inbound' | 'outbound'
+
+export interface DshSettingsConfig {
+  provider: string
+  model: string
+  dshHome: string
+  permissionMode: 'read-only' | 'workspace-write' | 'danger-full-access'
+}
+
+export interface BrowserConfig {
+  executablePath: string
+  headless: boolean
+  slowMoMs: number
+}
+
+export interface OwnerChannelsConfig {
+  qq: string
+  bilibiliUid: string
+  douyinName: string
+  douyinUid: string
+}
+
+export interface QQPlatformConfig {
+  enabled: boolean
+  mode: 'onebot_v11' | 'official_v2'
+  onebotWsUrl: string
+  onebotHttpUrl: string
+  onebotAccessToken: string
+  officialAppId: string
+  officialClientSecret: string
+  officialApiBase: string
+  enableQzoneBrowser: boolean
+}
+
+export interface BilibiliPlatformConfig {
+  enabled: boolean
+  sessdata: string
+  biliJct: string
+  dedeUserId: string
+  defaultInterests: string[]
+}
+
+export interface DouyinPlatformConfig {
+  enabled: boolean
+  defaultInterests: string[]
+}
+
+export interface RhythmConfig {
+  mode: RhythmMode
+  allowMultiMessage: boolean
+  typingEnabled: boolean
+  interMessageMinSeconds: number
+  interMessageMaxSeconds: number
+}
+
+export interface ProactiveConfig {
+  enabled: boolean
+  timezoneOffset: number
+  quietHours: [number, number]
+  minContactIntervalMinutes: number
+  roamIntervalMinutes: number
+  heartbeatTickMinutes: number
+}
+
+export interface AppConfig {
+  baseDir: string
+  dsh: DshSettingsConfig
+  persona: {
+    file: string
+  }
+  storage: {
+    sqlitePath: string
+    browserProfilesDir: string
+  }
+  browser: BrowserConfig
+  owner: {
+    name: string
+    channels: OwnerChannelsConfig
+  }
+  platforms: {
+    qq: QQPlatformConfig
+    bilibili: BilibiliPlatformConfig
+    douyin: DouyinPlatformConfig
+  }
+  rhythm: RhythmConfig
+  proactive: ProactiveConfig
+}
+
+export interface DailyScheduleSlot {
+  startHour: number
+  endHour: number
+  phase: string
+  activity: string
+  moodHint: string
+}
+
+export interface BackstoryItem {
+  id: string
+  text: string
+  visibility: 'public' | 'hidden'
+  revealStage: number
+}
+
+export interface SecretItem {
+  id: string
+  text: string
+  revealCondition: string
+}
+
+export interface PlatformEtiquette {
+  role: string
+  tone: string
+  suitableFor: string
+}
+
+export interface PersonaConfig {
+  identity: {
+    name: string
+    age: string
+    gender: string
+    role: string
+    city: string
+    occupation: string
+    style: string[]
+  }
+  coreTraits: string[]
+  dailySchedule: DailyScheduleSlot[]
+  backstory: BackstoryItem[]
+  secrets: SecretItem[]
+  platformEtiquette: Record<PlatformId, PlatformEtiquette>
+}
+
+export interface MoodState {
+  mood: string
+  energy: number
+  activity: string
+  updatedAt: string
+}
+
+export interface RelationshipState {
+  stage: RelationshipStage
+  intimacy: number
+  updatedAt: string
+}
+
+export interface ProactiveState {
+  lastContactAt: string | null
+  lastContactByPlatform: Partial<Record<PlatformId, string>>
+  lastRoamAt: string | null
+  lastRoamPlatform: PlatformId | null
+}
+
+export interface MemoryRecord {
+  id: number
+  category: string
+  content: string
+  importance: number
+  tags: string[]
+  createdAt: string
+  updatedAt: string
+}
+
+export interface LifeEventRecord {
+  id: string
+  kind: string
+  platform: PlatformId | 'offline'
+  title: string
+  summary: string
+  moodImpact: string
+  visibility: 'private' | 'public'
+  sharedWithOwner: boolean
+  createdAt: string
+}
+
+export interface RoamHistoryRecord {
+  id: number
+  platform: PlatformId
+  itemId: string
+  url: string
+  title: string
+  author: string
+  summary: string
+  action: 'viewed' | 'liked' | 'coined' | 'favorited' | 'commented' | 'posted' | 'shared'
+  createdAt: string
+}
+
+export interface SocialMessageRecord {
+  id: number
+  platform: PlatformId
+  umo: string
+  direction: MessageDirection
+  senderId: string
+  content: string
+  media: string[]
+  createdAt: string
+}
+
+export interface PromiseRecord {
+  id: string
+  content: string
+  dueAt: string
+  preferredPlatform: PlatformId
+  status: 'pending' | 'fulfilled' | 'cancelled'
+  createdAt: string
+  fulfilledAt: string | null
+}
+
+export interface RoamFeedItem {
+  platform: PlatformId
+  itemId: string
+  url: string
+  title: string
+  author: string
+  summary: string
+  stats?: {
+    views?: number | string
+    likes?: number | string
+    comments?: number | string
+    favorites?: number | string
+  }
+  topComments?: Array<{ author: string; text: string }>
+}
+
+export interface OutboundPayload {
+  text: string
+  link?: string
+  imageUrl?: string
+  reason?: string
+}
+
+export interface InboundSocialEvent {
+  platform: PlatformId
+  umo: string
+  senderId: string
+  senderName?: string
+  text: string
+  imageUrls?: string[]
+  rawId?: string
+  receivedAt: string
+}
+
+export type RhythmStep =
+  | { kind: 'typing'; delayMs?: number }
+  | { kind: 'delay'; delayMs: number }
+  | { kind: 'text'; content: string }

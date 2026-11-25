@@ -1,0 +1,55 @@
+{
+  "name": "deepseek-space",
+  "version": "0.1.0",
+  "description": "Living multi-platform AI companion built on DeepSeek Harness (QQ, Bilibili, Douyin)",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "bin": {
+    "deepseek-space": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./dsh-plugin": {
+      "types": "./dist/dsh-plugin/index.d.ts",
+      "default": "./dist/dsh-plugin/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsx watch src/cli.ts daemon",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "daemon": "node dist/cli.js daemon",
+    "web": "node dist/cli.js web",
+    "login": "node dist/cli.js login",
+    "roam": "node dist/cli.js roam",
+    "doctor": "node dist/cli.js doctor"
+  },
+  "dependencies": {
+    "@deepseek-ai/cordis": "~4.1.0",
+    "@deepseek-ai/dsh": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-sdk-client": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-system-prompt": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-tools": "0.2.2-rc.5",
+    "@deepseek-ai/schemastery": "~3.19.0",
+    "better-sqlite3": "^12.4.1",
+    "playwright-core": "^1.56.1",
+    "ws": "^8.18.3",
+    "yaml": "^2.8.1"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/node": "^24.10.1",
+    "@types/ws": "^8.18.1",
+    "tsx": "^4.20.6",
+    "typescript": "^5.9.3",
+    "vitest": "^4.0.8"
+  }
+}

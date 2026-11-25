@@ -1,0 +1,71 @@
+dsh:
+  provider: "deepseek-official"
+  model: "deepseek-v4-flash"
+  dshHome: "./.dsh-home"
+  permissionMode: "danger-full-access"
+
+persona:
+  file: "./persona.example.yaml"
+
+storage:
+  sqlitePath: "./data/living-companion.sqlite"
+  browserProfilesDir: "./data/browser-profiles"
+
+browser:
+  executablePath: "${CHROME_EXECUTABLE_PATH}"
+  headless: true
+  slowMoMs: 120
+
+owner:
+  name: "主人"
+  channels:
+    qq: "${QQ_OWNER_ID}"
+    bilibiliUid: "${BILIBILI_OWNER_UID}"
+    douyinName: "${DOUYIN_OWNER_NAME}"
+    douyinUid: "${DOUYIN_OWNER_UID}"
+
+platforms:
+  qq:
+    enabled: true
+    mode: "onebot_v11" # "onebot_v11" (NapCat/Lagrange) or "official_v2"
+    onebotWsUrl: "${ONEBOT_WS_URL}"
+    onebotHttpUrl: "${ONEBOT_HTTP_URL}"
+    onebotAccessToken: "${ONEBOT_ACCESS_TOKEN}"
+    officialAppId: "${QQ_APP_ID}"
+    officialClientSecret: "${QQ_CLIENT_SECRET}"
+    officialApiBase: "https://api.sgroup.qq.com"
+    enableQzoneBrowser: true
+
+  bilibili:
+    enabled: true
+    sessdata: "${BILIBILI_SESSDATA}"
+    biliJct: "${BILIBILI_JCT}"
+    dedeUserId: "${BILIBILI_DEDE_USER_ID}"
+    defaultInterests:
+      - "独立游戏"
+      - "数码测评"
+      - "日常Vlog"
+      - "音乐现场"
+
+  douyin:
+    enabled: true
+    defaultInterests:
+      - "美食探店"
+      - "搞笑日常"
+      - "小猫小狗"
+      - "城市夜景"
+
+rhythm:
+  mode: "natural" # "instant" | "natural" | "slow"
+  allowMultiMessage: true
+  typingEnabled: true
+  interMessageMinSeconds: 3
+  interMessageMaxSeconds: 12
+
+proactive:
+  enabled: true
+  timezoneOffset: 8
+  quietHours: [0, 7]
+  minContactIntervalMinutes: 120
+  roamIntervalMinutes: 45
+  heartbeatTickMinutes: 10
