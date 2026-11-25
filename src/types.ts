@@ -70,6 +70,19 @@ export interface ProactiveConfig {
   heartbeatTickMinutes: number
 }
 
+export interface System1Config {
+  provider: 'laya' | 'jev' | 'heuristic'
+  baseUrl: string
+  endpointPath: string
+  apiKey: string
+  timeoutMs: number
+  fallbackToHeuristic: boolean
+}
+
+export interface OutboxConfig {
+  observeMode: boolean
+}
+
 export interface AppConfig {
   baseDir: string
   dsh: DshSettingsConfig
@@ -92,6 +105,8 @@ export interface AppConfig {
   }
   rhythm: RhythmConfig
   proactive: ProactiveConfig
+  system1: System1Config
+  outbox: OutboxConfig
 }
 
 export interface DailyScheduleSlot {
@@ -158,6 +173,55 @@ export interface ProactiveState {
   lastRoamPlatform: PlatformId | null
 }
 
+export type WakeupImpulse =
+  | 'roam_bilibili'
+  | 'roam_douyin'
+  | 'roam_qzone'
+  | 'ambient_life_event'
+  | 'contact_owner'
+  | 'publish_post'
+  | 'write_diary'
+  | 'fulfill_promise'
+  | 'rest'
+
+export type EmotionalTone =
+  | 'calm'
+  | 'bored'
+  | 'lonely'
+  | 'slightly_annoyed'
+  | 'excited_to_share'
+  | 'sleepy'
+
+export type AmbientEventCategory =
+  | 'street_encounter'
+  | 'food_coffee'
+  | 'work_illustration'
+  | 'weather_mood'
+  | 'pet_moment'
+  | 'random_thought'
+
+export type OwnerMessageTone = 'warm' | 'casual' | 'perfunctory' | 'stressed' | 'playful'
+
+export interface DriveState {
+  boredom: number
+  loneliness: number
+  irritation: number
+  shareUrge: number
+  energy: number
+  lastTickAt: string
+  unansweredOutboundSince: string | null
+}
+
+export interface ContextOverlay {
+  promptText: string
+  impulse: WakeupImpulse
+  emotionalTone: EmotionalTone
+  source: 'laya' | 'jev' | 'heuristic'
+  confidence: number
+  updatedAt: string
+  expiresAt: string
+}
+
 export interface MemoryRecord {
   id: number
   category: string
@@ -220,6 +284,7 @@ export interface RoamFeedItem {
   title: string
   author: string
   summary: string
+  transcript?: string
   stats?: {
     views?: number | string
     likes?: number | string

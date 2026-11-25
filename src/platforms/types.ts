@@ -17,7 +17,7 @@ export interface SendMessageResult {
   ok: boolean
   platform: PlatformId
   umo: string
-  status?: 'sent' | 'login_required' | 'challenge_detected' | 'not_configured' | 'error'
+  status?: 'sent' | 'observed' | 'login_required' | 'challenge_detected' | 'not_configured' | 'error'
   messageId?: string
   error?: string
 }
@@ -25,7 +25,7 @@ export interface SendMessageResult {
 export interface PublishPostResult {
   ok: boolean
   platform: PlatformId
-  status: 'published' | 'login_required' | 'challenge_detected' | 'not_supported' | 'error'
+  status: 'published' | 'observed' | 'login_required' | 'challenge_detected' | 'not_supported' | 'error'
   postId?: string
   url?: string
   error?: string

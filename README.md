@@ -1,4 +1,4 @@
-# DeepSeek Space — 基于 DeepSeek Harness 的跨平台“活人”AI伴侣
+# DeepSeek-Space — 基于 DeepSeek Harness 的跨平台“活人”AI伴侣
 
 `deepseek-space` 以 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（Cordis 插件微内核 + 完整工具执行环）为基座，融合 **AIFriend** 的“活人感”生活/记忆/节奏引擎与 **AstrBot** 的统一多平台 `UMO` 路由思想，打造一个能够**在现实时间线中自主生活、刷 B站/抖音/QQ空间，并自主决定在不同平台给主人发不同消息**的个人 AI 伴侣。
 

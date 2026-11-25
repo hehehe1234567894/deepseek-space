@@ -120,6 +120,8 @@ export function loadAppConfig(explicitPath?: string, cwd: string = process.cwd()
   const douyin = (platforms.douyin as Record<string, unknown> | undefined) ?? {}
   const rhythm = data.rhythm ?? {}
   const proactive = data.proactive ?? {}
+  const system1 = data.system1 ?? {}
+  const outbox = data.outbox ?? {}
 
   const quietRaw = Array.isArray(proactive.quietHours) ? proactive.quietHours : [0, 7]
   const quietStart = asNum(quietRaw[0], 0)
@@ -217,6 +219,20 @@ export function loadAppConfig(explicitPath?: string, cwd: string = process.cwd()
       minContactIntervalMinutes: Math.max(5, asNum(proactive.minContactIntervalMinutes, 120)),
       roamIntervalMinutes: Math.max(5, asNum(proactive.roamIntervalMinutes, 45)),
       heartbeatTickMinutes: Math.max(1, asNum(proactive.heartbeatTickMinutes, 10)),
+    },
+    system1: {
+      provider:
+        system1.provider === 'jev' || system1.provider === 'heuristic' || system1.provider === 'laya'
+          ? system1.provider
+          : 'laya',
+      baseUrl: asString(system1.baseUrl, 'http://127.0.0.1:8000'),
+      endpointPath: asString(system1.endpointPath, '/v1/systemone'),
+      apiKey: asRawString(system1.apiKey),
+      timeoutMs: Math.max(200, asNum(system1.timeoutMs, 3000)),
+      fallbackToHeuristic: asBool(system1.fallbackToHeuristic, true),
+    },
+    outbox: {
+      observeMode: asBool(outbox.observeMode, false),
     },
   }
 }

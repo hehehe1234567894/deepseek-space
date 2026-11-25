@@ -69,3 +69,14 @@ proactive:
   minContactIntervalMinutes: 120
   roamIntervalMinutes: 45
   heartbeatTickMinutes: 10
+
+system1:
+  provider: "laya" # "laya" | "jev" | "heuristic"
+  baseUrl: "${SYSTEM1_BASE_URL}"
+  endpointPath: "/v1/systemone"
+  apiKey: "${SYSTEM1_API_KEY}"
+  timeoutMs: 3000
+  fallbackToHeuristic: true
+
+outbox:
+  observeMode: false # true = 记录计划发送的消息/动态而不实际调用外部平台发送接口

@@ -2,6 +2,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import Database from 'better-sqlite3'
 import type {
+  ContextOverlay,
+  DriveState,
   LifeEventRecord,
   MemoryRecord,
   MessageDirection,
@@ -555,6 +557,45 @@ export class LivingStore {
 
   setDshSessionId(sessionId: string | null): void {
     this.setJson('dsh_session', { sessionId })
+  }
+
+  getRoamSessionId(): string | null {
+    const data = this.getJson<{ sessionId: string | null }>('roam_session', { sessionId: null })
+    return data.sessionId
+  }
+
+  setRoamSessionId(sessionId: string | null): void {
+    this.setJson('roam_session', { sessionId })
+  }
+
+  getDriveState(): DriveState {
+    return this.getJson<DriveState>('drive_state', {
+      boredom: 30,
+      loneliness: 25,
+      irritation: 0,
+      shareUrge: 15,
+      energy: 80,
+      lastTickAt: new Date().toISOString(),
+      unansweredOutboundSince: null,
+    })
+  }
+
+  setDriveState(next: DriveState): DriveState {
+    this.setJson('drive_state', next)
+    return next
+  }
+
+  getContextOverlay(now: Date = new Date()): ContextOverlay | null {
+    const data = this.getJson<ContextOverlay | null>('context_overlay', null)
+    if (!data) return null
+    if (data.expiresAt && new Date(data.expiresAt).getTime() <= now.getTime()) {
+      return null
+    }
+    return data
+  }
+
+  setContextOverlay(overlay: ContextOverlay | null): void {
+    this.setJson('context_overlay', overlay)
   }
 }
 
