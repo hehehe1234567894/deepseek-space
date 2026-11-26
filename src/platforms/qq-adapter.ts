@@ -46,6 +46,7 @@ export class QQAdapter implements SocialPlatformAdapter {
     private readonly config: AppConfig,
     private readonly deps: QQAdapterDeps = {},
   ) {
+    this.meta.supportsStickers = config.platforms.qq.mode === 'onebot_v11'
     this.fetchFn = deps.fetchFn ?? fetch
     this.WebSocketCtor = deps.WebSocketCtor ?? WebSocket
     this.listenInbound = deps.listenInbound ?? true
@@ -143,8 +144,16 @@ export class QQAdapter implements SocialPlatformAdapter {
       return
     }
 
-    const parsed = parseOneBotMessage(payload.message, typeof payload.raw_message === 'string' ? payload.raw_message : '')
-    if (!parsed.text && parsed.imageUrls.length === 0) return
+    const parsed = parseOneBotMessage(
+      payload.message,
+      typeof payload.raw_message === 'string' ? payload.raw_message : '',
+    )
+    if (!parsed.text && parsed.imageUrls.length === 0 && !parsed.replyToMessageId) return
+
+    const finalText = parsed.text || (parsed.imageUrls.length > 0 ? '[图片消息]' : '[引用回复]')
+    const quotedText = parsed.replyToMessageId
+      ? await this.fetchOneBotQuotedMessage(parsed.replyToMessageId, senderId, String(payload.self_id ?? ''))
+      : null
 
     const senderObj = payload.sender as Record<string, unknown> | undefined
     const event: InboundSocialEvent = {
@@ -152,7 +161,9 @@ export class QQAdapter implements SocialPlatformAdapter {
       umo: formatUmo('qq', 'private', senderId),
       senderId,
       senderName: typeof senderObj?.nickname === 'string' ? senderObj.nickname : undefined,
-      text: parsed.text || '[图片消息]',
+      ...(parsed.replyToMessageId ? { replyToMessageId: parsed.replyToMessageId } : {}),
+      ...(quotedText ? { quotedText } : {}),
+      text: finalText,
       imageUrls: parsed.imageUrls,
       rawId: payload.message_id !== undefined ? String(payload.message_id) : undefined,
       receivedAt: new Date().toISOString(),
@@ -160,6 +171,46 @@ export class QQAdapter implements SocialPlatformAdapter {
 
     if (this.onInbound) {
       await this.onInbound(event)
+    }
+  }
+
+  private async fetchOneBotQuotedMessage(messageId: string, ownerId: string, botId: string): Promise<string | null> {
+    const { onebotHttpUrl, onebotAccessToken } = this.config.platforms.qq
+    if (!onebotHttpUrl) return null
+
+    const headers: Record<string, string> = { 'content-type': 'application/json' }
+    if (onebotAccessToken) headers.Authorization = `Bearer ${onebotAccessToken}`
+
+    try {
+      const res = await this.fetchFn(`${onebotHttpUrl.replace(/\/$/, '')}/get_msg`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ message_id: /^\d+$/.test(messageId) ? Number(messageId) : messageId }),
+        signal: AbortSignal.timeout(1500),
+      })
+      if (!res.ok) return null
+      const json = (await res.json()) as {
+        data?: {
+          message_type?: string
+          sender?: { user_id?: string | number }
+          target_id?: string | number
+          peer_id?: string | number
+          message?: unknown
+          raw_message?: string
+        }
+      }
+      if (json.data?.message_type !== 'private') return null
+      const sender = String(json.data.sender?.user_id ?? '')
+      const peer = String(json.data.peer_id ?? json.data.target_id ?? '')
+      if (sender !== ownerId && !(botId && sender === botId && peer === ownerId)) return null
+      const quoted = parseOneBotMessage(
+        json.data.message,
+        typeof json.data.raw_message === 'string' ? json.data.raw_message : '',
+      )
+      const snippet = quoted.text.trim()
+      return snippet ? snippet.slice(0, 120) : null
+    } catch {
+      return null
     }
   }
 
@@ -176,6 +227,7 @@ export class QQAdapter implements SocialPlatformAdapter {
       method: 'POST',
       headers,
       body: JSON.stringify({ user_id: Number(targetId) || targetId, event_type: 1 }),
+      signal: AbortSignal.timeout(500),
     }).catch(() => undefined)
   }
 
@@ -199,11 +251,16 @@ export class QQAdapter implements SocialPlatformAdapter {
     payload: OutboundPayload,
   ): Promise<SendMessageResult> {
     const { onebotHttpUrl, onebotAccessToken } = this.config.platforms.qq
-    const textWithImage = payload.imageUrl
-      ? `${payload.text}\n[CQ:image,file=${payload.imageUrl}]`.trim()
+    const image = payload.stickerMedia ?? payload.imageUrl
+    const message = image
+      ? [
+          ...(payload.text ? [{ type: 'text', data: { text: payload.text } }] : []),
+          { type: 'image', data: { file: image } },
+        ]
       : payload.text
 
     const userId: string | number = /^\d+$/.test(targetId) ? Number(targetId) : targetId
+    const params = { user_id: userId, message, ...(!image ? { auto_escape: true } : {}) }
 
     if (onebotHttpUrl) {
       const headers: Record<string, string> = { 'content-type': 'application/json' }
@@ -214,7 +271,7 @@ export class QQAdapter implements SocialPlatformAdapter {
         const res = await this.fetchFn(`${onebotHttpUrl.replace(/\/$/, '')}/send_private_msg`, {
           method: 'POST',
           headers,
-          body: JSON.stringify({ user_id: userId, message: textWithImage }),
+          body: JSON.stringify(params),
         })
         const json = (await res.json().catch(() => ({}))) as {
           status?: string
@@ -222,7 +279,7 @@ export class QQAdapter implements SocialPlatformAdapter {
           data?: { message_id?: number | string }
           message?: string
         }
-        if (!res.ok || (json.status && json.status !== 'ok' && json.retcode !== 0)) {
+        if (!res.ok || (json.retcode !== undefined && json.retcode !== 0) || (json.status && json.status !== 'ok')) {
           return {
             ok: false,
             platform: 'qq',
@@ -239,15 +296,13 @@ export class QQAdapter implements SocialPlatformAdapter {
           messageId: json.data?.message_id !== undefined ? String(json.data.message_id) : undefined,
         }
       } catch (err) {
-        // Fall through to WS if HTTP fails while WS is connected
-        if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-          return {
-            ok: false,
-            platform: 'qq',
-            umo,
-            status: 'error',
-            error: err instanceof Error ? err.message : String(err),
-          }
+        // A lost HTTP response cannot tell us whether OneBot already delivered the message.
+        return {
+          ok: false,
+          platform: 'qq',
+          umo,
+          status: 'error',
+          error: err instanceof Error ? err.message : String(err),
         }
       }
     }
@@ -256,7 +311,7 @@ export class QQAdapter implements SocialPlatformAdapter {
       this.ws.send(
         JSON.stringify({
           action: 'send_private_msg',
-          params: { user_id: userId, message: textWithImage },
+          params,
         }),
       )
       return { ok: true, platform: 'qq', umo, status: 'sent' }
@@ -502,8 +557,9 @@ export class QQAdapter implements SocialPlatformAdapter {
 export function parseOneBotMessage(
   message: unknown,
   rawFallback = '',
-): { text: string; imageUrls: string[] } {
+): { text: string; imageUrls: string[]; replyToMessageId?: string } {
   const imageUrls: string[] = []
+  let replyToMessageId: string | undefined
   if (Array.isArray(message)) {
     const textParts: string[] = []
     for (const seg of message) {
@@ -514,12 +570,14 @@ export function parseOneBotMessage(
       } else if (item.type === 'image') {
         const url = item.data?.url ?? item.data?.file
         if (typeof url === 'string' && url) imageUrls.push(url)
+      } else if (item.type === 'reply' && item.data?.id !== undefined) {
+        replyToMessageId = String(item.data.id).trim()
       } else if (item.type === 'json') {
         const cardText = extractOneBotJsonCard(item.data?.data)
         if (cardText) textParts.push(cardText)
       }
     }
-    return { text: textParts.join(' ').replace(/\s+/g, ' ').trim(), imageUrls }
+    return { text: textParts.join(' ').replace(/\s+/g, ' ').trim(), imageUrls, ...(replyToMessageId ? { replyToMessageId } : {}) }
   }
 
   const rawText = typeof message === 'string' ? message : rawFallback
@@ -528,8 +586,9 @@ export function parseOneBotMessage(
   while ((match = cqImageRe.exec(rawText)) !== null) {
     if (match[1]) imageUrls.push(match[1])
   }
+  replyToMessageId = rawText.match(/\[CQ:reply,[^\]]*id=([^,\]]+)[^\]]*\]/)?.[1]?.trim()
   const stripped = rawText.replace(/\[CQ:[^\]]+\]/g, '').trim()
-  return { text: stripped, imageUrls }
+  return { text: stripped, imageUrls, ...(replyToMessageId ? { replyToMessageId } : {}) }
 }
 
 function extractOneBotJsonCard(raw: unknown): string | null {

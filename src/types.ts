@@ -61,6 +61,8 @@ export interface RhythmConfig {
   typingEnabled: boolean
   interMessageMinSeconds: number
   interMessageMaxSeconds: number
+  firstReplyMaxMs?: number
+  decisionTimeoutMs?: number
 }
 
 export interface ProactiveConfig {
@@ -121,6 +123,7 @@ export interface AppConfig {
     douyin: DouyinPlatformConfig
   }
   rhythm: RhythmConfig
+  stickers?: Record<string, string>
   proactive: ProactiveConfig
   system1: System1Config
   outbox: OutboxConfig
@@ -321,6 +324,8 @@ export interface OutboundPayload {
   text: string
   link?: string
   imageUrl?: string
+  stickerId?: string
+  stickerMedia?: string
   reason?: string
 }
 
@@ -329,6 +334,8 @@ export interface InboundSocialEvent {
   umo: string
   senderId: string
   senderName?: string
+  replyToMessageId?: string
+  quotedText?: string
   text: string
   imageUrls?: string[]
   rawId?: string

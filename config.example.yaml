@@ -61,8 +61,12 @@ rhythm:
   mode: "natural" # "instant" | "natural" | "slow"
   allowMultiMessage: true
   typingEnabled: true
-  interMessageMinSeconds: 3
-  interMessageMaxSeconds: 12
+  interMessageMinSeconds: 0.7 # 分段间隔，允许 0–4 秒
+  interMessageMaxSeconds: 2.5
+  firstReplyMaxMs: 2600 # 首段目标上限，包含排队和生成时间
+  decisionTimeoutMs: 400 # 节奏判断与生成并行，到期使用本地判断
+
+stickers: {} # 可选，QQ OneBot 表情包。例：smile: "./assets/smile.gif"（相对配置文件）
 
 proactive:
   enabled: true

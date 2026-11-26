@@ -129,8 +129,23 @@ export function loadAppConfig(explicitPath?: string, cwd: string = process.cwd()
   const quietStart = asNum(quietRaw[0], 0)
   const quietEnd = asNum(quietRaw[1], 7)
 
-  const minGap = Math.max(1, asNum(rhythm.interMessageMinSeconds, 3))
-  const maxGap = Math.max(minGap, asNum(rhythm.interMessageMaxSeconds, 12))
+  const minGap = Math.min(4, Math.max(0, asNum(rhythm.interMessageMinSeconds, 0.7)))
+  const maxGap = Math.min(4, Math.max(minGap, asNum(rhythm.interMessageMaxSeconds, 2.5)))
+  const stickers: Record<string, string> = Object.create(null)
+  for (const [id, source] of Object.entries(data.stickers ?? {})) {
+    if (!/^[a-z0-9_-]{1,32}$/.test(id) || typeof source !== 'string' || !source.trim()) continue
+    const asset = source.trim()
+    if (/^https:\/\//i.test(asset)) {
+      try {
+        const url = new URL(asset)
+        if (!url.username && !url.password) stickers[id] = url.href
+      } catch {
+        continue
+      }
+    } else if (!asset.includes('://')) {
+      stickers[id] = resolveRelativePath(baseDir, asset)
+    }
+  }
 
   return {
     baseDir,
@@ -215,7 +230,10 @@ export function loadAppConfig(explicitPath?: string, cwd: string = process.cwd()
       typingEnabled: asBool(rhythm.typingEnabled, true),
       interMessageMinSeconds: minGap,
       interMessageMaxSeconds: maxGap,
+      firstReplyMaxMs: Math.min(5_000, Math.max(0, asNum(rhythm.firstReplyMaxMs, 2600))),
+      decisionTimeoutMs: Math.min(800, Math.max(50, asNum(rhythm.decisionTimeoutMs, 400))),
     },
+    stickers,
     proactive: {
       enabled: asBool(proactive.enabled, true),
       timezoneOffset: asNum(proactive.timezoneOffset, 8),

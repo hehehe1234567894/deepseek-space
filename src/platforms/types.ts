@@ -9,6 +9,7 @@ export interface PlatformMeta {
   id: PlatformId
   displayName: string
   supportsDirectMessage: boolean
+  supportsStickers?: boolean
   supportsPublicPost: boolean
   supportsRoam: boolean
 }

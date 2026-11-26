@@ -45,6 +45,8 @@ function textRender(_args: unknown, value: unknown) {
 }
 
 function resolvePluginConfig(config: Config): AppConfig {
+  const daemonConfig = process.env.DSH_SPACE_DAEMON_CONFIG
+  if (daemonConfig) return loadAppConfig(daemonConfig, REPO_ROOT)
   const candidate = config.configPath?.trim()
   if (candidate) {
     try {
@@ -70,6 +72,8 @@ export function apply(ctx: Context, config: Config): void {
     appConfig.browser,
   )
   const hub = new SocialHub(appConfig, store)
+
+  const sendingReplies = new Set<number>()
 
   if (appConfig.platforms.qq.enabled) {
     // Plugin mode uses outbound HTTP/QZone only; the daemon owns inbound OneBot WS.
@@ -97,6 +101,7 @@ export function apply(ctx: Context, config: Config): void {
   })
 
   const isSessionActiveForCompanion = (sessionId?: string): boolean => {
+    if (store.getConversationScope(sessionId)) return true
     if (!appConfig.dsh.onlyBoundSessions) return true
     if (!sessionId) return false
     if (appConfig.dsh.boundSessionIds.includes(sessionId)) return true
@@ -118,7 +123,7 @@ export function apply(ctx: Context, config: Config): void {
       const sid = (assembleCtx as { agent?: { session?: { id?: string } } } | undefined)?.agent
         ?.session?.id
       if (!isSessionActiveForCompanion(sid)) return ''
-      return personaEngine.buildSystemPrompt(store)
+      return personaEngine.buildSystemPrompt(store, new Date(), Boolean(store.getConversationScope(sid)))
     },
   })
 
@@ -148,6 +153,10 @@ export function apply(ctx: Context, config: Config): void {
           type: 'string',
           description: '可选：附带的图片 URL（目前主要支持 QQ）',
         },
+        stickerId: {
+          type: 'string',
+          description: `可选：发送配置中的表情包 ID。${Object.keys(appConfig.stickers ?? {}).join('、')}`,
+        },
         reason: {
           type: 'string',
           description: '可选：选择这个平台和发送这条消息的简短原因',
@@ -168,21 +177,35 @@ export function apply(ctx: Context, config: Config): void {
         },
         render: textRender,
       },
-      async execute(args) {
-        const res = await hub.sendToOwner(args.platform as PlatformId, {
-          text: args.text,
-          link: args.link,
-          imageUrl: args.imageUrl,
-          reason: args.reason,
-        })
-        return toToolOutput({
-          ok: res.ok,
-          platform: res.platform,
-          umo: res.umo,
-          ...(res.status !== undefined ? { status: res.status } : {}),
-          ...(res.messageId !== undefined ? { messageId: res.messageId } : {}),
-          ...(res.error !== undefined ? { error: res.error } : {}),
-        })
+      async execute(args, exec) {
+        const scope = store.getConversationScope(exec.agent?.session?.id)
+        const umo = scope?.umo.startsWith(`${args.platform}:`) ? scope.umo : undefined
+        const inboundId = umo ? scope?.inboundId : undefined
+        if (umo && inboundId !== undefined && (sendingReplies.has(inboundId) || store.hasOutboundAfter(umo, inboundId))) {
+          return toToolOutput({ ok: true, platform: args.platform, umo, status: 'already_sent' })
+        }
+        if (inboundId !== undefined) sendingReplies.add(inboundId)
+        try {
+          const res = await hub.sendToOwner(args.platform as PlatformId, {
+            text: args.text,
+            link: args.link,
+            imageUrl: args.imageUrl,
+            stickerId: args.stickerId,
+            reason: args.reason,
+          }, umo, umo && scope?.arrivedAt !== undefined
+            ? { timing: { elapsedMs: Math.max(0, Date.now() - scope.arrivedAt), pace: scope.pace } }
+            : undefined)
+          return toToolOutput({
+            ok: res.ok,
+            platform: res.platform,
+            umo: res.umo,
+            ...(res.status !== undefined ? { status: res.status } : {}),
+            ...(res.messageId !== undefined ? { messageId: res.messageId } : {}),
+            ...(res.error !== undefined ? { error: res.error } : {}),
+          })
+        } finally {
+          if (inboundId !== undefined) sendingReplies.delete(inboundId)
+        }
       },
     }),
   )
@@ -602,7 +625,8 @@ export function apply(ctx: Context, config: Config): void {
         },
         render: textRender,
       },
-      async execute(args) {
+      async execute(args, exec) {
+        const scope = store.getConversationScope(exec.agent?.session?.id)
         if (args.action === 'save') {
           if (!args.content?.trim()) {
             return toToolOutput<{ ok: boolean; error?: string }>({
@@ -615,6 +639,7 @@ export function apply(ctx: Context, config: Config): void {
             content: args.content.trim(),
             importance: args.importance ?? 6,
             tags: args.tags,
+            umo: scope?.umo,
           })
           return toToolOutput<{ ok: boolean; memory?: JsonVal }>({
             ok: true,
@@ -622,12 +647,13 @@ export function apply(ctx: Context, config: Config): void {
           })
         }
         if (args.action === 'search') {
-          const memories = store.searchMemories(args.query ?? '', args.limit ?? 10)
+          const memories = store.searchMemories(args.query ?? '', args.limit ?? 10, scope)
           return toToolOutput<{ ok: boolean; memories?: JsonVal }>({
             ok: true,
             memories: memories as unknown as JsonVal,
           })
         }
+        if (scope) return toToolOutput({ ok: false, error: '请用 search 并提供要查找的关键词。' })
         const memories = store.listMemories(args.limit ?? 15)
         return toToolOutput<{ ok: boolean; memories?: JsonVal }>({
           ok: true,
@@ -712,8 +738,10 @@ export function apply(ctx: Context, config: Config): void {
             Number.isFinite(dueDate.getTime()) &&
             dueDate.getTime() > Date.now()
           ) {
-            const targetSessionId =
-              exec.agent?.session?.id ?? store.getDshSessionId() ?? undefined
+            const actorSessionId = exec.agent?.session?.id
+            const targetSessionId = store.getConversationScope(actorSessionId)
+              ? store.getDshSessionId() ?? undefined
+              : actorSessionId ?? store.getDshSessionId() ?? undefined
             try {
               const entry = await dshSchedule.create(
                 {
@@ -724,7 +752,7 @@ export function apply(ctx: Context, config: Config): void {
                     ? { kind: 'session', sessionId: targetSessionId }
                     : { kind: 'new_once' },
                 },
-                targetSessionId,
+                actorSessionId ?? targetSessionId,
               )
               if (entry?.id) dshScheduleId = entry.id
             } catch (err) {

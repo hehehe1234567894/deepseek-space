@@ -8,7 +8,7 @@
 
 1. **System 1（Laya / Jev）+ System 2（DeepSeek Harness）双脑架构**
    - **本地 System 1（~33ms 零幻觉判断）**：内置本地 **Laya**（兼容 `POST /v1/systemone`）与 **Jev** 接口及启发式自动兜底。后台每轮心跳零 Token 演化五维内驱力（无聊度、孤独度、小情绪/委屈、分享欲、精力），由 Laya 决定是否真正唤醒大模型、决定此刻冲动类型（刷B站、刷抖音、自己发生一件连贯的身边小事、写个人日记、发动态或联系主人），并**动态编辑内心状态提示词注入上下文**。
-   - **Router / Roam Worker 双 Session 隔离**：借鉴 `dsh-superagent-prototype`，日常对话/主动联系留在主 Router 会话，重度网页漫游运行在独立的 `roamSession` Worker 会话中，互不污染上下文。
+   - **会话与长期记忆**：私聊按会话取回相关的 SQLite 记忆，支持项目别名、中文两字关键词和近似拼写。同一话题的短追问可沿用最近的对话，最多连续四轮。换话题或超过 30 分钟会新开对话。需要接上其他平台时，在消息里说清来源，例如「接着聊昨天在 B站说的月港」。
    - **原生复用 DSH 时间上下文**：直接依赖 DeepSeek Harness 内置 `@deepseek-ai/dsh-time-context` 感知时间，不在人格提示词中重复硬编码时间。
    - **Observe Mode（观察模式）**：可在 `config.yaml` 设置 `outbox.observeMode: true`，先只记录计划发送的消息与动态而不真发到外部平台，方便前期审计调性。
 2. **多平台像真人一样漫游与互动（无群聊、无桌面形象）**
@@ -31,6 +31,8 @@ laya-serve
 ```
 
 未启动 Laya 时，`deepseek-space` 会按 `system1.fallbackToHeuristic: true` 自动使用内置五维内驱力启发式判断，仍可正常开箱运行。
+
+私聊生成时，Laya 通过同一个 `/v1/systemone` 接口并行选择回复节奏。首段等待扣除排队和生成所耗的时间，`rhythm.firstReplyMaxMs` 和分段间隔都有上限。节奏判断离线、超时或无有效结果时自动采用本地节奏。
 
 ---
 
@@ -58,6 +60,7 @@ cp persona.example.yaml persona.yaml
 - 填入 `DEEPSEEK_API_KEY`
 - 配置 QQ OneBot v11（例如 NapCat 暴露的 `ws://127.0.0.1:3001` 与 `http://127.0.0.1:3000`）以及主人 QQ 号 `QQ_OWNER_ID`
 - 填入主人在 B站的 UID（`BILIBILI_OWNER_UID`）和抖音昵称（`DOUYIN_OWNER_NAME`）
+- QQ OneBot 可在 `stickers` 中登记表情包，例如 `smile: "./assets/smile.gif"`。素材可用相对配置文件的本地图片，或你已授权的 HTTPS 图片地址。素材不可用或渠道不支持时会发正文。
 
 ### 3. 扫码登录 B站 / 抖音 / QQ空间
 

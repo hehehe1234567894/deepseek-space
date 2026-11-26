@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type { ToolDefinition, ToolRegistrationOptions } from '@deepseek-ai/dsh-tools'
 import * as plugin from '../src/dsh-plugin/index.js'
+import { LivingStore } from '../src/storage/living-store.js'
 
 describe('DeepSeek Harness living-companion plugin', () => {
   let tmpDir: string | null = null
@@ -231,6 +232,29 @@ describe('DeepSeek Harness living-companion plugin', () => {
     expect(out.ok).toBe(true)
     expect(out.dshScheduleId).toBe('sched-999')
     expect(scheduleCreateSpy).toHaveBeenCalledTimes(1)
+
+    const store = new LivingStore(path.join(tmpDir, 'scoped.sqlite'))
+    try {
+      const qq = { agent: { session: { id: 'incoming-qq' } } }
+      const bili = { agent: { session: { id: 'incoming-bili' } } }
+      const qqScope = { umo: 'qq:private:10086' }
+      const biliScope = { umo: 'bilibili:private:998877' }
+      store.setConversationScope('incoming-qq', qqScope)
+      store.setConversationScope('incoming-bili', biliScope)
+      expect(renderSec(qq)).toContain('林夏')
+      expect(firstTool.opts?.when?.(qq as never)).toBe(true)
+      const memory = registered.find(({ def }) => def.name === 'memory_manage')!.def
+      await memory.execute({ action: 'save', content: '月港的交付日是周五', tags: ['月港'] }, qq as never)
+      expect(await memory.execute({ action: 'search', query: '月港' }, bili as never))
+        .toMatchObject({ ok: true, memories: [] })
+      store.setConversationScope('incoming-bili', { ...biliScope, continuedUmos: [qqScope.umo] })
+      expect(await memory.execute({ action: 'search', query: '月港' }, bili as never))
+        .toMatchObject({ ok: true, memories: [{ content: '月港的交付日是周五' }] })
+      store.setConversationScope('incoming-qq', null)
+      expect(renderSec(qq)).toBe('')
+    } finally {
+      store.close()
+    }
 
     await fiber.dispose()
   })

@@ -1,121 +1,98 @@
 import type { RhythmConfig, RhythmStep } from '../types.js'
 
-const URL_OR_CODE_PATTERN = /https?:\/\/\S+|`[^`]+`/
+const PROTECTED_PARAGRAPH = /https?:\/\/\S+|\]\(|`+|^\s*(?:>|[-*+]\s|\d+[.)]\s)/m
+const FENCE = /^\s{0,3}(`{3,}|~{3,})/
+const SHORT_REPLY_CHARS = 42
+export type ReplyPace = 'quick' | 'natural' | 'considered'
 
-function splitLongClause(sentence: string, maxBubbleChars = 42): string[] {
-  if (sentence.length <= maxBubbleChars || URL_OR_CODE_PATTERN.test(sentence)) {
-    return [sentence]
-  }
-  const clauses = sentence
-    .split(/(?<=[，；,;])\s*/)
-    .map((c) => c.trim())
-    .filter(Boolean)
-  if (clauses.length <= 1) return [sentence]
-
-  const result: string[] = []
-  let current = ''
-  for (const clause of clauses) {
-    if (!current) {
-      current = clause
-    } else if (current.length + clause.length <= 36) {
-      current += clause
-    } else {
-      result.push(current)
-      current = clause
-    }
-  }
-  if (current) result.push(current)
-  return result
+export function normalizeDeliveryText(text: string): string {
+  const cleaned = text.trim()
+  if (cleaned.split('\n').some((line) => FENCE.test(line))) return cleaned
+  return cleaned.split('\n').map((line) =>
+    PROTECTED_PARAGRAPH.test(line) ? line : line.replace(/[ \t]*\|\|\|[ \t]*/g, '\n'),
+  ).join('\n')
 }
 
-/**
- * Splits a conversational reply into short, human-like chat bubbles
- * while preserving URLs and code spans intact.
- */
+/** Split at conversational boundaries, keeping Markdown blocks and links intact. */
 export function chunkIntoMessages(text: string, maxChunks = 4): string[] {
   const cleaned = text.trim()
   if (!cleaned) return []
-  if (maxChunks <= 1) return [cleaned]
+  if (maxChunks <= 1) return [normalizeDeliveryText(cleaned)]
 
-  // Preserve code blocks as single messages
-  if (cleaned.includes('```')) {
+  const paragraphs: Array<{ text: string; atomic: boolean }> = []
+  let lines: string[] = []
+  let fence = ''
+  const flush = (atomic = false) => {
+    if (lines.length) paragraphs.push({ text: lines.join('\n'), atomic })
+    lines = []
+  }
+  for (const line of cleaned.split('\n')) {
+    const marker = line.match(FENCE)?.[1]
+    if (fence) {
+      lines.push(line)
+      if (marker && marker[0] === fence[0] && marker.length >= fence.length && line.trim() === marker) {
+        flush(true)
+        fence = ''
+      }
+    } else if (marker) {
+      flush()
+      fence = marker
+      lines.push(line)
+    } else if (!line.trim()) {
+      flush()
+    } else {
+      lines.push(line)
+    }
+  }
+  flush(Boolean(fence))
+
+  const chunks = paragraphs.flatMap(({ text: paragraph, atomic }) => {
+    if (atomic || PROTECTED_PARAGRAPH.test(paragraph)) return [paragraph]
+    if (paragraph.includes('|||')) return paragraph.split(/\s*\|\|\|\s*/).filter(Boolean)
+    if (cleaned.length <= SHORT_REPLY_CHARS) return [paragraph]
+    const parts = paragraph.split(/\n+|(?<=\.)\s+|(?<=[。！？!?；;])\s*/).filter(Boolean)
+    return parts.flatMap((part) => part.length > 42
+      ? part.split(/(?<=[，,])\s*/).filter(Boolean)
+      : [part])
+  })
+  if (cleaned.length <= SHORT_REPLY_CHARS && !cleaned.includes('|||') && !paragraphs.some(({ atomic }) => atomic)) {
     return [cleaned]
   }
 
-  // First split by explicit bubble markers (`|||`) or newlines
-  const rawSegments = cleaned
-    .split(/\s*\|\|\|\s*|\n+/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-
-  const candidates: string[] = []
-  for (const seg of rawSegments) {
-    if (seg.length <= 28 || URL_OR_CODE_PATTERN.test(seg)) {
-      candidates.push(seg)
-      continue
-    }
-    const sentences = seg
-      .split(/(?<=[。！？!?…~～])\s*/)
-      .map((p) => p.trim())
-      .filter(Boolean)
-    for (const sentence of sentences) {
-      candidates.push(...splitLongClause(sentence, 42))
-    }
-  }
-
-  if (candidates.length <= 1) return [cleaned.replace(/\s*\|\|\|\s*/g, '\n')]
-  if (candidates.length <= maxChunks) return candidates
-
-  const merged = candidates.slice(0, maxChunks - 1)
-  merged.push(candidates.slice(maxChunks - 1).join(' '))
-  return merged
+  const visible = chunks.map((chunk) => chunk.trim()).filter(Boolean)
+  if (visible.length <= maxChunks) return visible
+  return [...visible.slice(0, maxChunks - 1), visible.slice(maxChunks - 1).join('\n\n')]
 }
 
 export function planDeliverySteps(
   text: string,
   config: RhythmConfig,
   random: () => number = Math.random,
+  timing?: { elapsedMs: number; pace?: ReplyPace },
 ): RhythmStep[] {
-  const normalizedSingle = text.replace(/\s*\|\|\|\s*/g, '\n').trim()
-  const chunks = config.allowMultiMessage
-    ? chunkIntoMessages(text, 4)
-    : [normalizedSingle].filter(Boolean)
-  if (chunks.length === 0) return []
+  const chunks = config.allowMultiMessage ? chunkIntoMessages(text) : [normalizeDeliveryText(text)].filter(Boolean)
+  if (!chunks.length) return []
 
-  const initialDelayMs =
-    config.mode === 'instant'
-      ? 120
-      : config.mode === 'slow'
-        ? 2_200
-        : 650
-
-  const minGapMs = Math.max(1, config.interMessageMinSeconds) * 1_000
-  const maxGapMs = Math.max(minGapMs, config.interMessageMaxSeconds * 1_000)
+  const pace = timing?.pace ?? 'natural'
+  const instant = config.mode === 'instant'
+  const firstTargetMs = instant ? 0 : config.mode === 'slow' ? 2200 :
+    { quick: 500, natural: 950, considered: 1800 }[pace] + Math.round(random() * 200)
+  const initialDelayMs = Math.max(0, Math.min(firstTargetMs, config.firstReplyMaxMs ?? 2600) - (timing?.elapsedMs ?? 0))
+  const minGapMs = Math.min(4000, Math.max(0, config.interMessageMinSeconds * 1000))
+  const maxGapMs = Math.min(4000, Math.max(minGapMs, config.interMessageMaxSeconds * 1000))
+  const gapFactor = { quick: 0.7, natural: 1, considered: 1.25 }[pace]
 
   const steps: RhythmStep[] = []
-  if (config.typingEnabled && config.mode !== 'instant') {
-    steps.push({ kind: 'typing' })
-  }
-  steps.push({ kind: 'delay', delayMs: initialDelayMs })
-
-  for (let i = 0; i < chunks.length; i++) {
-    const chunk = chunks[i]!
-    steps.push({ kind: 'text', content: chunk })
-    if (i < chunks.length - 1) {
-      if (config.typingEnabled && config.mode !== 'instant') {
-        steps.push({ kind: 'typing' })
-      }
-      const nextChunk = chunks[i + 1] ?? ''
-      const gap =
-        config.mode === 'instant'
-          ? 120
-          : Math.min(
-              maxGapMs,
-              Math.max(minGapMs, Math.round(nextChunk.length * 110 + random() * 1_200)),
-            )
-      steps.push({ kind: 'delay', delayMs: gap })
+  for (const [index, content] of chunks.entries()) {
+    const delayMs = index === 0 ? initialDelayMs :
+      instant ? Math.min(120, maxGapMs) : Math.min(maxGapMs, Math.max(minGapMs,
+        Math.round((350 + content.length * 35 + random() * 240) * gapFactor),
+      ))
+    if (delayMs > 0) {
+      if (config.typingEnabled && !instant) steps.push({ kind: 'typing' })
+      steps.push({ kind: 'delay', delayMs })
     }
+    steps.push({ kind: 'text', content })
   }
-
   return steps
 }

@@ -1,9 +1,12 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import Database from 'better-sqlite3'
+import type { ReplyPace } from '../life/rhythm-engine.js'
+import { compileMemoryQuery, MIN_MEMORY_RELEVANCE } from './memory-search.js'
 import type {
   ContextOverlay,
   DriveState,
+  InboundSocialEvent,
   LifeEventRecord,
   LifeEventStatus,
   MemoryRecord,
@@ -23,6 +26,23 @@ export interface NewMemoryInput {
   content: string
   importance?: number
   tags?: string[]
+  umo?: string
+}
+
+export interface ConversationScope {
+  umo: string
+  continuedUmos?: string[]
+  inboundId?: number
+  arrivedAt?: number
+  pace?: ReplyPace
+}
+
+export interface ConversationContinuation {
+  sessionId: string
+  topic: string
+  updatedAt: number
+  turns: number
+  recalledIds: number[]
 }
 
 export interface NewLifeEventInput {
@@ -127,6 +147,12 @@ export class LivingStore {
         created_at TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS inbound_receipts (
+        umo TEXT NOT NULL,
+        raw_id TEXT NOT NULL,
+        PRIMARY KEY (umo, raw_id)
+      );
+
       CREATE TABLE IF NOT EXISTS promises (
         id TEXT PRIMARY KEY,
         content TEXT NOT NULL,
@@ -146,6 +172,7 @@ export class LivingStore {
       CREATE INDEX IF NOT EXISTS idx_memories_importance ON memories(importance DESC, updated_at DESC);
       CREATE INDEX IF NOT EXISTS idx_roam_platform_created ON roam_history(platform, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_messages_created ON social_messages(created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_messages_umo ON social_messages(umo, id DESC);
       CREATE INDEX IF NOT EXISTS idx_promises_status_due ON promises(status, due_at ASC);
     `)
 
@@ -153,6 +180,7 @@ export class LivingStore {
     for (const stmt of [
       "ALTER TABLE life_events ADD COLUMN status TEXT NOT NULL DEFAULT 'done'",
       "ALTER TABLE life_events ADD COLUMN reason TEXT NOT NULL DEFAULT ''",
+      'ALTER TABLE memories ADD COLUMN umo TEXT',
     ]) {
       try {
         this.db.exec(stmt)
@@ -174,8 +202,8 @@ export class LivingStore {
     const tags = input.tags ?? []
 
     const existing = this.db
-      .prepare('SELECT id, importance, tags_json, created_at FROM memories WHERE category = ? AND content = ? LIMIT 1')
-      .get(input.category, input.content) as
+      .prepare('SELECT id, importance, tags_json, created_at FROM memories WHERE category = ? AND content = ? AND umo IS ? LIMIT 1')
+      .get(input.category, input.content, input.umo ?? null) as
       | { id: number; importance: number; tags_json: string; created_at: string }
       | undefined
 
@@ -198,9 +226,9 @@ export class LivingStore {
 
     const res = this.db
       .prepare(
-        'INSERT INTO memories (category, content, importance, tags_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+        'INSERT INTO memories (category, content, importance, tags_json, created_at, updated_at, umo) VALUES (?, ?, ?, ?, ?, ?, ?)',
       )
-      .run(input.category, input.content, importance, JSON.stringify(tags), now, now)
+      .run(input.category, input.content, importance, JSON.stringify(tags), now, now, input.umo ?? null)
 
     return {
       id: Number(res.lastInsertRowid),
@@ -220,20 +248,27 @@ export class LivingStore {
     return rows.map(mapMemoryRow)
   }
 
-  searchMemories(query: string, limit = 10): MemoryRecord[] {
+  searchMemories(query: string, limit = 10, scope?: ConversationScope): MemoryRecord[] {
     const trimmed = query.trim()
-    if (!trimmed) return this.listMemories(limit)
-    const terms = trimmed.split(/\s+/).filter(Boolean).slice(0, 6)
-    const whereParts = terms.map(() => '(content LIKE ? OR category LIKE ? OR tags_json LIKE ?)')
-    const params: unknown[] = []
-    for (const term of terms) {
-      const pattern = `%${term}%`
-      params.push(pattern, pattern, pattern)
+    if (!trimmed) return scope ? [] : this.listMemories(limit)
+    const bounded = Math.max(1, limit)
+    const scopes = scope ? [scope.umo, ...(scope.continuedUmos ?? [])] : []
+    const where = scope ? `WHERE umo IS NULL OR umo IN (${scopes.map(() => '?').join(', ')})` : ''
+    const candidates = this.db
+      .prepare(`SELECT * FROM memories ${where} ORDER BY importance DESC, updated_at DESC${scope ? '' : ' LIMIT 500'}`)
+      .iterate(...scopes) as Iterable<Record<string, unknown>>
+
+    const score = compileMemoryQuery(trimmed)
+    const scored: Array<{ record: MemoryRecord; rank: number }> = []
+    for (const row of candidates) {
+      const record = mapMemoryRow(row)
+      const aliasScore = Math.max(0, ...record.tags.map(score))
+      const relevance = Math.max(score(record.content), aliasScore >= MIN_MEMORY_RELEVANCE ? aliasScore + 5 : 0)
+      if (relevance >= MIN_MEMORY_RELEVANCE) scored.push({ record, rank: relevance + record.importance * 0.25 })
     }
-    params.push(Math.max(1, limit))
-    const sql = `SELECT * FROM memories WHERE ${whereParts.join(' OR ')} ORDER BY importance DESC, updated_at DESC LIMIT ?`
-    const rows = this.db.prepare(sql).all(...params) as Array<Record<string, unknown>>
-    return rows.map(mapMemoryRow)
+
+    scored.sort((a, b) => b.rank - a.rank)
+    return scored.slice(0, bounded).map((entry) => entry.record)
   }
 
   // ── Life Events ────────────────────────────────────────────────────────────
@@ -385,6 +420,35 @@ export class LivingStore {
   }
 
   // ── Social Messages ────────────────────────────────────────────────────────
+
+  recordInboundBatch(events: InboundSocialEvent[], combine: (events: InboundSocialEvent[]) => InboundSocialEvent) {
+    const claim = this.db.prepare('INSERT OR IGNORE INTO inbound_receipts (umo, raw_id) VALUES (?, ?)')
+    return this.db.transaction(() => {
+      const fresh = events.filter((event) => !event.rawId || claim.run(event.umo, event.rawId).changes > 0)
+      if (!fresh.length) return null
+      const event = combine(fresh)
+      const message = this.recordSocialMessage({
+        ...event,
+        direction: 'inbound',
+        content: event.text,
+        media: event.imageUrls,
+      })
+      return { event, message }
+    })()
+  }
+
+  listConversationMessages(umo: string, limit: number, beforeId = Number.MAX_SAFE_INTEGER): SocialMessageRecord[] {
+    const rows = this.db.prepare(
+      'SELECT * FROM social_messages WHERE umo = ? AND id < ? ORDER BY id DESC LIMIT ?',
+    ).all(umo, beforeId, limit) as Array<Record<string, unknown>>
+    return rows.map(mapMessageRow).reverse()
+  }
+
+  hasOutboundAfter(umo: string, afterId: number): boolean {
+    return Boolean(this.db.prepare(
+      "SELECT 1 FROM social_messages WHERE umo = ? AND id > ? AND direction = 'outbound' LIMIT 1",
+    ).get(umo, afterId))
+  }
 
   recordSocialMessage(input: NewSocialMessageInput): SocialMessageRecord {
     const now = new Date().toISOString()
@@ -595,6 +659,30 @@ export class LivingStore {
 
   setDshSessionId(sessionId: string | null): void {
     this.setJson('dsh_session', { sessionId })
+  }
+
+  getConversationScope(sessionId?: string): ConversationScope | undefined {
+    if (!sessionId) return undefined
+    return this.getJson<ConversationScope | null>(`conversation_turn:${sessionId}`, null) ?? undefined
+  }
+
+  setConversationScope(sessionId: string, scope: ConversationScope | null): void {
+    const key = `conversation_turn:${sessionId}`
+    if (scope) {
+      this.setJson(key, scope)
+    } else {
+      this.db.prepare('DELETE FROM kv_state WHERE key = ?').run(key)
+    }
+  }
+
+  getConversationContinuation(umo: string): ConversationContinuation | null {
+    return this.getJson(`conversation_continuation:${umo}`, null)
+  }
+
+  setConversationContinuation(umo: string, continuation: ConversationContinuation | null): void {
+    const key = `conversation_continuation:${umo}`
+    if (continuation) this.setJson(key, continuation)
+    else this.db.prepare('DELETE FROM kv_state WHERE key = ?').run(key)
   }
 
   getRoamSessionId(): string | null {

@@ -53,7 +53,7 @@ describe('CompanionDaemon', () => {
 
     const runSpy = vi.fn(async (input: string) => ({
       sessionId: 'sess-test-1',
-      finalResponse: '第一条回你。\n第二条告诉你！',
+      finalResponse: '第一条回你。|||第二条告诉你！',
       finishReason: 'stop',
       events: [],
       notifications: [{ method: 'mock', params: { input } }],

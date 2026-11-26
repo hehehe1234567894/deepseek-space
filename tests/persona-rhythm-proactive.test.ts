@@ -78,7 +78,7 @@ describe('PersonaEngine, RhythmEngine & ProactiveScheduler', () => {
 
   it('chunks long replies into 1-3 chat bubbles while preserving URLs', () => {
     const chunks = chunkIntoMessages(
-      '第一句是吐槽。\n第二句继续补充。\n第三句发给你！\n第四句结尾。',
+      '第一句是吐槽，我等了半小时才轮到点单。\n第二句继续补充，太晚了我干脆改成外带。\n第三句发给你，我把店名抄在下一条！\n第四句结尾。',
       3,
     )
     expect(chunks).toHaveLength(3)
@@ -101,7 +101,7 @@ describe('PersonaEngine, RhythmEngine & ProactiveScheduler', () => {
       interMessageMinSeconds: 2,
       interMessageMaxSeconds: 4,
     }, () => 0.5)
-    expect(steps.filter((s) => s.kind === 'text')).toHaveLength(2)
+    expect(steps.filter((s) => s.kind === 'text')).toHaveLength(1)
     expect(steps.some((s) => s.kind === 'typing')).toBe(true)
   })
 

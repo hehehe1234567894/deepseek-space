@@ -1,4 +1,4 @@
-import { planDeliverySteps } from '../life/rhythm-engine.js'
+import { normalizeDeliveryText, planDeliverySteps, type ReplyPace } from '../life/rhythm-engine.js'
 import { createLogger } from '../logger.js'
 import type { LivingStore } from '../storage/living-store.js'
 import type {
@@ -7,6 +7,7 @@ import type {
   PlatformId,
   RhythmConfig,
 } from '../types.js'
+import { resolveStickerMedia } from './sticker-media.js'
 import { resolveOwnerUmo } from './umo.js'
 import type {
   InboundMessageHandler,
@@ -65,7 +66,12 @@ export class SocialHub {
     platform: PlatformId,
     payload: OutboundPayload,
     explicitUmo?: string,
-    opts?: { skipRhythm?: boolean; rhythmOverride?: RhythmConfig },
+    opts?: {
+      skipRhythm?: boolean
+      rhythmOverride?: RhythmConfig
+      timing?: { elapsedMs: number; pace?: ReplyPace }
+      isActive?: () => boolean
+    },
   ): Promise<SendMessageResult> {
     const adapter = this.adapters.get(platform)
     if (!adapter) {
@@ -89,97 +95,76 @@ export class SocialHub {
       }
     }
 
-    const bodyText = payload.text.replace(/\s*\|\|\|\s*/g, '\n').trim()
-    const combinedText = payload.link
-      ? `${bodyText}\n${payload.link}`.trim()
-      : bodyText
+    const { text, link, stickerId, stickerMedia: _stickerMedia, ...message } = payload
+    const bodyText = normalizeDeliveryText(text)
+    const combinedText = [bodyText, link].filter(Boolean).join('\n')
+    const stickerSource = stickerId && adapter.meta.supportsStickers && Object.hasOwn(this.config.stickers ?? {}, stickerId)
+      ? this.config.stickers?.[stickerId]
+      : undefined
+    const fallback = '这次发不了表情包。'
+    const record = (content: string, media: string[]) => {
+      this.store.recordSocialMessage({ platform, umo, direction: 'outbound', senderId: 'self', content, media })
+      this.store.recordContact(platform)
+    }
+    const active = () => opts?.isActive?.() ?? true
+    const unsent: SendMessageResult = { ok: false, platform, umo, status: 'error', error: 'No message delivered.' }
+    if (!active()) return unsent
 
     if (this.config.outbox.observeMode) {
-      logger.info(`[OBSERVE] Planned outbound DM on ${platform}`, { umo, preview: combinedText.slice(0, 120) })
-      this.store.recordSocialMessage({
-        platform,
-        umo,
-        direction: 'outbound',
-        senderId: 'self',
-        content: `[OBSERVE] ${combinedText}`,
-        media: payload.imageUrl ? [payload.imageUrl] : [],
-      })
-      return {
-        ok: true,
-        platform,
-        umo,
-        status: 'observed',
-      }
+      const content = combinedText || (stickerSource || message.imageUrl ? '' : stickerId ? fallback : '')
+      if (!content && !stickerSource && !message.imageUrl) return unsent
+      logger.info(`[OBSERVE] Planned outbound DM on ${platform}`, { umo, preview: content.slice(0, 120) })
+      record(`[OBSERVE] ${content}`, [message.imageUrl, stickerSource].filter((item): item is string => Boolean(item)))
+      return { ok: true, platform, umo, status: 'observed' }
     }
 
     const effectiveRhythm = opts?.rhythmOverride ?? this.config.rhythm
+    const textToPlan = bodyText ? text : combinedText
     const steps = opts?.skipRhythm
-      ? [{ kind: 'text' as const, content: bodyText }]
-      : planDeliverySteps(payload.text, effectiveRhythm)
+      ? [{ kind: 'text' as const, content: bodyText || combinedText }]
+      : planDeliverySteps(textToPlan, effectiveRhythm, Math.random, opts?.timing)
+    if (!steps.length && message.imageUrl) steps.push({ kind: 'text', content: '' })
+    const lastTextIndex = steps.findLastIndex((step) => step.kind === 'text')
+    const delivered: string[] = []
+    const media: string[] = []
+    let result = unsent
+    try {
+      for (const [index, step] of steps.entries()) {
+        if (!active()) return unsent
+        if (step.kind === 'typing') {
+          void adapter.sendTyping?.(umo).catch(() => undefined)
+        } else if (step.kind === 'delay') {
+          await this.sleepFn(step.delayMs)
+        } else {
+          const isLast = index === lastTextIndex
+          const bubble = isLast && bodyText && link ? `${step.content}\n${link}` : step.content
+          const imageUrl = isLast ? message.imageUrl : undefined
+          if (!bubble && !imageUrl) continue
+          result = await adapter.sendMessage(umo, { ...message, text: bubble, imageUrl })
+          if (!result.ok) return result
+          delivered.push(bubble)
+          if (imageUrl) media.push(imageUrl)
+        }
+      }
 
-    const textBubbles = steps.filter(
-      (s): s is { kind: 'text'; content: string } => s.kind === 'text',
-    )
-
-    if (textBubbles.length <= 1) {
-      const result = await adapter.sendMessage(umo, {
-        ...payload,
-        text: combinedText,
-      })
-      if (result.ok) {
-        this.store.recordSocialMessage({
-          platform,
-          umo,
-          direction: 'outbound',
-          senderId: 'self',
-          content: combinedText,
-          media: payload.imageUrl ? [payload.imageUrl] : [],
-        })
-        this.store.recordContact(platform)
+      if (stickerSource && active()) {
+        const image = await resolveStickerMedia(stickerSource)
+        if (image && active()) {
+          const sticker = await adapter.sendMessage(umo, { text: '', stickerMedia: image }).catch(() => unsent)
+          if (sticker.ok) {
+            media.push(stickerSource)
+            return result.ok ? result : sticker
+          }
+        }
+      }
+      if (!result.ok && stickerId && active()) {
+        result = await adapter.sendMessage(umo, { text: fallback })
+        if (result.ok) delivered.push(fallback)
       }
       return result
+    } finally {
+      if (delivered.length || media.length) record(delivered.join('\n'), media)
     }
-
-    let lastResult: SendMessageResult = {
-      ok: false,
-      platform,
-      umo,
-      status: 'error',
-      error: 'No message bubbles generated.',
-    }
-    let bubbleIndex = 0
-    for (const step of steps) {
-      if (step.kind === 'typing') {
-        await adapter.sendTyping?.(umo)
-      } else if (step.kind === 'delay') {
-        await this.sleepFn(step.delayMs)
-      } else if (step.kind === 'text') {
-        const isLast = bubbleIndex === textBubbles.length - 1
-        bubbleIndex++
-        const bubbleText =
-          isLast && payload.link ? `${step.content}\n${payload.link}`.trim() : step.content
-        const res = await adapter.sendMessage(umo, {
-          ...payload,
-          text: bubbleText,
-          imageUrl: isLast ? payload.imageUrl : undefined,
-        })
-        lastResult = res
-        if (!res.ok) return res
-      }
-    }
-
-    if (lastResult.ok) {
-      this.store.recordSocialMessage({
-        platform,
-        umo,
-        direction: 'outbound',
-        senderId: 'self',
-        content: combinedText,
-        media: payload.imageUrl ? [payload.imageUrl] : [],
-      })
-      this.store.recordContact(platform)
-    }
-    return lastResult
   }
 
   async publishPost(

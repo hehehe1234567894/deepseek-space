@@ -1,4 +1,5 @@
 import { createLogger } from '../logger.js'
+import type { ReplyPace } from './rhythm-engine.js'
 import type {
   AmbientEventCategory,
   DriveState,
@@ -91,6 +92,7 @@ export class DecisionEngine {
   async callSystem1(
     state: Record<string, unknown>,
     questions: Record<string, System1QuestionSpec>,
+    timeoutMs = this.config.timeoutMs,
   ): Promise<Record<string, unknown>> {
     const endpoint = `${this.config.baseUrl.replace(/\/$/, '')}${this.config.endpointPath}`
     const headers: Record<string, string> = {
@@ -104,7 +106,7 @@ export class DecisionEngine {
       method: 'POST',
       headers,
       body: JSON.stringify({ state, questions }),
-      signal: AbortSignal.timeout(this.config.timeoutMs),
+      signal: AbortSignal.timeout(timeoutMs),
     })
 
     if (!res.ok) {
@@ -118,6 +120,26 @@ export class DecisionEngine {
       (json.data as Record<string, unknown> | undefined) ??
       json
     return root
+  }
+
+  async chooseReplyPace(
+    input: { platform: PlatformId; messageLength: number; hasImages: boolean; tone: OwnerMessageTone },
+    timeoutMs: number,
+  ): Promise<ReplyPace | undefined> {
+    if (this.config.provider === 'heuristic') return undefined
+    const criteria = ['quick', 'natural', 'considered'] as const
+    try {
+      const raw = await this.callSystem1(input, {
+        reply_pace: {
+          type: 'choice',
+          criteria: [...criteria],
+          instructions: 'Choose a reply pace: quick for light or urgent turns, natural for ordinary chat, considered for sensitive or longer turns. Classify only the supplied metadata.',
+        },
+      }, Math.min(this.config.timeoutMs, timeoutMs))
+      return extractChoiceResult(raw.reply_pace, criteria) ?? undefined
+    } catch {
+      return undefined
+    }
   }
 
   async evaluateWakeup(input: WakeupEvaluationInput): Promise<WakeupDecision> {
@@ -579,10 +601,10 @@ function extractChoiceResult<T extends string>(
     const probs = obj.probabilities as Record<string, number> | undefined
     if (probs) {
       let best: T | null = null
-      let bestScore = -1
+      let bestScore = 0
       for (const option of allowed) {
         const s = probs[option]
-        if (typeof s === 'number' && s > bestScore) {
+        if (typeof s === 'number' && s <= 1 && s > bestScore) {
           bestScore = s
           best = option
         }
