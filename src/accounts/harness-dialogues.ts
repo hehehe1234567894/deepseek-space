@@ -11,10 +11,33 @@ import YAML from 'yaml'
 import { loadAppConfig } from '../config.js'
 import { appendDialogueRound, readDialogueHistory, readDialogueSending, type DialoguePreference } from './account-settings.js'
 
+const PAGE_SIZE = 60
+const MAX_SESSION_BYTES = 24 * 1024 * 1024
+const PREVIEW_BYTES = 256 * 1024
+
 interface DialogueMessage {
   seq: number
   role: 'user' | 'assistant'
   text: string
+  time?: number
+}
+
+interface DialoguePreview {
+  title?: string
+  preview?: string
+  lastMessageAt?: number
+}
+
+function describeDialogue(messages: readonly DialogueMessage[]): DialoguePreview {
+  const lead = messages.find(({ role }) => role === 'user') ?? messages[0]
+  if (!lead) return {}
+  const answer = messages.find(({ role, seq }) => role === 'assistant' && seq > lead.seq)
+  const compact = (text: string, length: number) => text.replace(/\s+/g, ' ').trim().slice(0, length)
+  return {
+    title: compact(lead.text, 76),
+    preview: answer && compact(answer.text, 110),
+    lastMessageAt: messages.at(-1)?.time,
+  }
 }
 
 export function dialogueMessages(events: readonly SessionEvent[]): DialogueMessage[] {
@@ -41,7 +64,10 @@ export function dialogueMessages(events: readonly SessionEvent[]): DialogueMessa
       }
     }
     if (visible && text && (message.role === 'user' || message.role === 'assistant')) {
-      result.push({ seq: event.seq, role: message.role, text: text.slice(0, 12_000) })
+      result.push({
+        seq: event.seq, role: message.role, text: text.slice(0, 12_000),
+        ...(Number.isSafeInteger(event.time) && event.time > 0 ? { time: event.time } : {}),
+      })
     }
   }
   return result
@@ -57,6 +83,8 @@ export class HarnessDialogues {
   private disposeStorage?: () => Promise<unknown> | unknown
   private busy = false
   private running: DeepSeekHarness | undefined
+  private readonly previews = new Map<SessionId, { revision: string; value: DialoguePreview }>()
+  private recentThread?: { id: SessionId; revision: string; messages: DialogueMessage[] }
 
   constructor(private readonly configPath: string, private readonly workspace: string) {}
 
@@ -86,36 +114,75 @@ export class HarnessDialogues {
     if (!fs.existsSync(path.join(loadAppConfig(this.configPath).dsh.dshHome, 'sessions'))) return []
     const storage = await this.getStorage()
     const items = await storage.list({ signal: AbortSignal.timeout(8000) })
-    return items.filter(({ header }) => this.visible(header.cwd, header.origin))
+    const sessions = items.filter(({ header }) => this.visible(header.cwd, header.origin))
       .sort((a, b) => b.header.createdAt - a.header.createdAt)
-      .slice(0, 40).map(({ header }) => ({ id: header.id, createdAt: header.createdAt }))
+      .slice(0, 40)
+    const visibleIds = new Set(sessions.map(({ header }) => header.id))
+    for (const id of this.previews.keys()) {
+      if (!visibleIds.has(id)) this.previews.delete(id)
+    }
+    const previewsDeadline = AbortSignal.timeout(1600)
+    const result = []
+    for (let i = 0; i < sessions.length; i += 4) {
+      result.push(...await Promise.all(sessions.slice(i, i + 4).map(async ({ header, revision, sizeBytes }) => {
+        let previous = this.previews.get(header.id)
+        if (previous?.revision !== revision && sizeBytes && sizeBytes <= PREVIEW_BYTES && !previewsDeadline.aborted) {
+          try {
+            const messages = await this.readVisible(storage, header.id, previewsDeadline, 120)
+            const value = describeDialogue(messages)
+            previous = { revision, value: { title: value.title, preview: value.preview } }
+            this.previews.set(header.id, previous)
+          } catch {
+            // A concurrent write or old session format can delay previews.
+          }
+        }
+        return { id: header.id, createdAt: header.createdAt, ...previous?.value }
+      })))
+    }
+    return result
   }
 
-  private async openVisible(id: string) {
+  private async readVisible(storage: SessionPersistence, id: SessionId, signal: AbortSignal, limit?: number) {
+    const handle = await storage.open(id, 'read', { signal })
+    try {
+      if (!this.visible(handle.header.cwd, handle.header.origin)) throw new DialogueError(404, '找不到该会话。')
+      return dialogueMessages((await handle.read(undefined, limit, { signal })).events)
+    } finally {
+      await handle.close()
+    }
+  }
+
+  async messages(id: string, before?: number, query = '') {
     if (!/^[A-Za-z0-9_-]{1,160}$/.test(id)) throw new DialogueError(404, '找不到该会话。')
     const storage = await this.getStorage()
     const signal = AbortSignal.timeout(8000)
-    const snapshot = await storage.stat(SessionId(id), { signal })
+    const sessionId = SessionId(id)
+    const snapshot = await storage.stat(sessionId, { signal })
     if (!snapshot || !this.visible(snapshot.header.cwd, snapshot.header.origin)) {
       throw new DialogueError(404, '找不到该会话。')
     }
-    if ((snapshot.sizeBytes ?? 0) > 24 * 1024 * 1024) {
+    if ((snapshot.sizeBytes ?? 0) > MAX_SESSION_BYTES) {
       throw new DialogueError(413, '此会话记录过大，请在原 Harness 客户端查看。')
     }
-    return storage.open(SessionId(id), 'read', { signal })
-  }
-
-  async messages(id: string, before?: number) {
-    const handle = await this.openVisible(id)
-    try {
-      const { events } = await handle.read(undefined, undefined, { signal: AbortSignal.timeout(8000) })
-      const messages = dialogueMessages(events).filter(({ seq }) => before === undefined || seq < before)
-      return {
-        messages: messages.slice(-60), hasMore: messages.length > 60,
-        continuation: before === undefined ? readDialogueHistory(this.configPath, id) : undefined,
-      }
-    } finally {
-      await handle.close()
+    const cache = this.recentThread
+    const messages = cache?.id === sessionId && cache.revision === snapshot.revision
+      ? cache.messages : await this.readVisible(storage, sessionId, signal)
+    if (messages.reduce((chars, { text }) => chars + text.length, 0) <= 1_500_000) {
+      this.recentThread = { id: sessionId, revision: snapshot.revision, messages }
+    } else if (cache?.id === sessionId) {
+      this.recentThread = undefined
+    }
+    const details = describeDialogue(messages)
+    this.previews.set(sessionId, { revision: snapshot.revision, value: details })
+    const needle = query.trim().normalize('NFKC').toLocaleLowerCase()
+    const matching = needle ? messages.filter(({ text }) => text.normalize('NFKC').toLocaleLowerCase().includes(needle)) : messages
+    const eligible = before === undefined ? matching : matching.filter(({ seq }) => seq < before)
+    return {
+      session: { id, createdAt: snapshot.header.createdAt, total: messages.length, ...details },
+      messages: eligible.slice(-PAGE_SIZE),
+      hasMore: eligible.length > PAGE_SIZE,
+      ...(needle ? { matchingCount: matching.length } : {}),
+      continuation: before === undefined ? readDialogueHistory(this.configPath, id) : undefined,
     }
   }
 
@@ -140,7 +207,7 @@ export class HarnessDialogues {
           provider: dsh.provider, model: dsh.model, maxTokens: 2000,
           env: {
             PATH: process.env.PATH, LANG: process.env.LANG, HOME: temporary,
-            DEEPSEEK_API_KEY: process.env.DEEPSEEK_API_KEY,
+            DEEPSEEK_API_KEY: dsh.deepSeekApiKey || process.env.DEEPSEEK_API_KEY,
             DEEPSEEK_BASE_URL: process.env.DEEPSEEK_BASE_URL,
           },
           initializeTimeoutMs: 15_000, requestTimeoutMs: 15_000,

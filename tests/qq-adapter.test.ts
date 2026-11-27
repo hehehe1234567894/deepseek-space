@@ -155,6 +155,9 @@ describe('QQAdapter', () => {
       text: '[表情:doge] [表情包: 小猫探头] [语音消息] [合并转发消息] [文件: 参考图.zip] 发给你啦',
       authoredText: '发给你啦',
       imageUrls: ['https://img.example/sticker.gif'],
+      stickerImageUrls: ['https://img.example/sticker.gif'],
+      voiceMessage: true,
+      voiceFileIds: ['abc.amr'],
       replyToMessageId: '777',
     })
 
@@ -163,6 +166,8 @@ describe('QQAdapter', () => {
     ).toEqual({
       text: '[表情:捂脸] 太离谱了 [语音消息]',
       imageUrls: [],
+      voiceMessage: true,
+      voiceFileIds: ['v.amr'],
       replyToMessageId: '888',
     })
   })

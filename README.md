@@ -32,17 +32,19 @@ chmod +x deepseek-space-linux-x64 && ./deepseek-space-linux-x64
 
 ### Windows 原生运行
 
-在 Windows x64 上可直接运行，使用当前 Windows 用户的独立目录，无需 WSL 或 Docker。Windows x64 构建机装好 Node.js 24 后，在项目目录运行：
+在 Windows x64 上双击 `deepseek-space-windows-x64-online.exe`，程序会安装到当前用户的 `%LOCALAPPDATA%\DeepSeekSpace` 并打开账号面板。安装包自带 Windows Node.js，首次启动联网安装锁定的运行依赖。用 `--port 3791` 改面板端口，`--install-only` 只安装，`--setup` 重新选择 Harness。
+
+在装好 Node.js 24、项目开发依赖和 PowerShell 7 的构建机上，运行 `pwsh -NoProfile -File deploy/build-windows-online.ps1` 可生成联网 EXE。需要预装所有运行依赖的离线包时，在 Windows x64 构建机上运行：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\deploy\build-windows.ps1
 ```
 
-构建产物为 `dist/native/deepseek-space-windows-x64.zip`，带 Windows Node.js 和运行依赖。解压到固定目录并运行 `.\deepseek-space.cmd`。直接从仓库安装时，先装 Windows x64 Node.js 24，再运行 `.\deepseek-space.cmd setup`。某些原生依赖缺少预构建文件时，构建机还需 Python 和 Visual Studio C++ 工具。
+离线构建产物为 `dist/native/deepseek-space-windows-x64.exe` 和同名 ZIP。ZIP 解压后运行其中的 `.\deepseek-space.cmd`。直接从仓库安装时，先装 Windows x64 Node.js 24，再运行 `.\deepseek-space.cmd setup`。某些原生依赖缺少预构建文件时，准备依赖的机器还需 Python 和 Visual Studio C++ 工具。
 
 安装时选择「复用已有 Harness」或「独立 Harness」。复用模式接受兼容的 `@deepseek-ai/dsh` npm 安装目录或其 `package.json`，能自动发现全局 npm 安装。独立模式使用 DeepSeek Space 随包准备的 Harness。两种模式都使用 `%LOCALAPPDATA%\DeepSeekSpace\state` 内的独立配置、账号、浏览器资料、SQLite 和 Harness 会话。选项可用 `.\deepseek-space.cmd setup` 重选，既有状态会保留。
 
-面板默认是 `http://127.0.0.1:3790`。填写状态目录下 `.env` 的 API Key 后，可用 `.\deepseek-space.cmd daemon`启动伴侣。用 `.\deepseek-space.cmd background start 3791` 让两个进程在当前用户登录后后台启动，日志写入状态目录的 `logs`。用 `.\deepseek-space.cmd background status` 查看状态、`.\deepseek-space.cmd background stop` 停止当前运行、`.\deepseek-space.cmd background remove` 移除自启任务。
+面板默认是 `http://127.0.0.1:3790`。填写状态目录下 `.env` 的 API Key 后，在安装目录运行 `.\deepseek-space.cmd daemon` 启动伴侣。用 `.\deepseek-space.cmd background start 3791` 让两个进程在当前用户登录后后台启动，日志写入状态目录的 `logs`。用 `.\deepseek-space.cmd background status` 查看状态、`.\deepseek-space.cmd background stop` 停止当前运行、`.\deepseek-space.cmd background remove` 移除自启任务。
 
 Windows 的 QQ 授权码命令为 `.\deepseek-space.cmd accounts qq-panel-code`。NapCat 可以和伴侣都跑在 Windows 本机，通过 OneBot 的本机地址连接。Windows 本机面板使用回环监听；已有 Ubuntu EasyTier 面板可继续从 Windows 浏览器访问。
 
@@ -116,7 +118,8 @@ cp persona.example.yaml persona.yaml
 - 填入 `DEEPSEEK_API_KEY`
 - 配置 QQ OneBot v11（例如 NapCat 暴露的 `ws://127.0.0.1:3001` 与 `http://127.0.0.1:3000`）以及主人 QQ 号 `QQ_OWNER_ID`
 - 填入主人在 B站的 UID（`BILIBILI_OWNER_UID`）和抖音昵称（`DOUYIN_OWNER_NAME`）
-- QQ OneBot 可在 `stickers` 中登记表情包，例如 `smile: "./assets/smile.gif"`。素材可用相对配置文件的本地图片，或你已授权的 HTTPS 图片地址。素材不可用或渠道不支持时会发正文。
+- QQ OneBot 可在 `stickers` 中登记表情包，例如 `smile: { source: "./assets/smile.gif", label: "开心点头" }`。旧的字符串路径仍可用。素材可以是本地图片或已授权的 HTTPS 图片，在面板的表情包库可编辑文字标注。收到 QQ 表情时使用平台已有的描述，收到匹配表情包库的图片时使用登记标注。普通图片按视觉配置处理。
+- 语音设置支持 DeepSeek 官方、OpenAI 语音接口和自定义兼容服务。DeepSeek 官方复用 `DEEPSEEK_API_KEY`，OpenAI 官方复用 `OPENAI_API_KEY`。API Key 可以在账号面板中写入，面板读取时只显示配置状态。当前语音收发接到 QQ OneBot，语音合成失败时用文字回复。语音功能默认关闭。
 
 ### 3. 绑定账号和扫码登录
 
@@ -126,13 +129,21 @@ cp persona.example.yaml persona.yaml
 
 通过 EasyTier 访问时，可用 `npm run accounts -- web --easytier-ip <虚拟IPv4> --port 3790 --tls-cert <证书文件> --tls-key <私钥文件>`。面板绑定到指定虚拟地址，请从同一虚拟子网使用 HTTPS 打开。证书须包含该虚拟 IP，私钥仅允许文件所有者访问。
 
-面板对话页显示当前项目的 Harness 会话文字。`npm run accounts -- dialogues status` 查看发送权限，`npm run accounts -- dialogues on` 开启，`npm run accounts -- dialogues off` 关闭。首次启动默认为关闭。开启后，面板可用所选会话的近期文字继续纯文本对话。回复通过工具关闭的独立 Harness 配置生成，续聊记录单独存放在本机 `.accounts/`，原 Harness 会话以只读方式打开。
+打开面板即可浏览当前项目的 Harness 会话。左侧可搜索会话标题，阅读区支持查找消息、加载更早消息和复制。`npm run accounts -- dialogues status` 查看发送权限，`npm run accounts -- dialogues on` 开启，`npm run accounts -- dialogues off` 关闭。首次启动默认为关闭。开启后，面板可用所选会话的近期文字继续纯文本对话。回复通过工具关闭的独立 Harness 配置生成，续聊记录单独存放在本机 `.accounts/`，原 Harness 会话以只读方式打开。
+
+「伴侣」页可搜索、新增、编辑和删除长期记忆。编辑内容后，旧记录会退出检索，相关会话后续会重新检索记忆。「回复模型」可以保存 DeepSeek API Key，保存后显示配置状态。
 
 QQ 可在账号面板填写联系人和接入配置。在可信终端运行 `npm run accounts -- qq-panel-code`（原生安装版用 `deepseek-space accounts qq-panel-code`），把一次性授权码填入 QQ 表单，十分钟内可完成一次保存或生成绑定码。面板只显示接入和绑定状态，已保存的账号标识和凭据不会返回浏览器。留空保留现有值，配置保存后由伴侣在下次启动时读取。
 
-QQ 支持 NapCat、Lagrange、LLOneBot 等 OneBot v11 实现的正向 WebSocket、反向 WebSocket 和 HTTP。OneBot 桥接账号在桥接器自己的界面登录。使用官方机器人时，配置 AppID、AppSecret 和回调端口，启动伴侣并完成腾讯回调验证，再从面板或用 `npm run accounts -- pair-qq` 生成绑定码，把五分钟内有效的绑定码私聊发给机器人。终端仍可用 `npm run accounts -- qq`、`npm run accounts -- bilibili` 和 `npm run accounts -- douyin` 填写对应平台的联系人与接入配置。
+首次交互式原生安装会询问 QQ 接入方式，升级保留已有选择。源代码部署可运行 `npm run accounts -- setup-qq` 打开同一菜单。Docker Compose 部署可在面板容器中用 `docker compose exec panel deepseek-space accounts setup-qq` 接入已有服务或选择官方 Bot。
 
-B 站和抖音可从面板尝试远程扫码，平台要求额外安全验证时可以切到 Ubuntu 浏览器处理。`npm run accounts -- verify bilibili` 或 `npm run accounts -- verify douyin` 检查本机保存的登录信息。个人微信可在面板通过官方 ClawBot 扫码授权，面板在需要时提供手机确认数字输入。当前实现保存机器人授权，伴侣自动收发待接入。
+1. 本机部署 NapCat。安装时先填写主人 QQ 号，也就是用来给伴侣发私聊的号码。安装器通过原作者的 GHCR NodeLoader 镜像部署 NapCat，并自动写入 OneBot 运行配置和 DeepSeek Space 的连接设置。NapCat 页面用于扫码授权。有 Docker 时，可用 `npm run accounts -- setup-qq napcat --image <本机镜像名> --owner-qq <主人QQ号>` 使用已导入的兼容镜像。有经过校验的 NodeLoader 根文件系统时，Linux 也可在 Bubblewrap 中运行。OneBot 和 NapCat 登录页分别监听本机 3001 和 6099。DeepSeek Space 启动时会拉起选定的本机 NapCat。
+2. 接入已有 NapCat 或兼容的 OneBot。填写主人 QQ 号和正向 WebSocket 地址。需要令牌的外部连接使用 `wss://`，令牌可在本机终端隐藏输入。无令牌的 `ws://` 可用于已自行保护的连接。
+3. 使用官方 QQ Bot。填写 AppID、AppSecret 和回调端口，启动伴侣并完成腾讯回调验证，再从面板或用 `npm run accounts -- pair-qq` 生成绑定码，在五分钟内私聊发送给机器人。首次无交互安装默认选择这项。
+
+终端仍可用 `npm run accounts -- qq`、`npm run accounts -- bilibili` 和 `npm run accounts -- douyin` 填写对应平台的联系人与接入配置。已有 QQ 绑定不会被首次安装流程覆盖。
+
+B 站和抖音可从面板尝试远程扫码。抖音扫码后如要求短信或手机验证，在手机或原登录浏览器完成，再点「验证完成，保存并关闭」。面板最多等待十分钟验证。`npm run accounts -- verify bilibili` 或 `npm run accounts -- verify douyin` 检查本机保存的登录信息。个人微信可在面板通过官方 ClawBot 扫码授权，面板在需要时提供手机确认数字输入。当前实现保存机器人授权，伴侣自动收发待接入。
 
 运行以下命令会打开真实 Chrome 窗口，你只需扫码一次，登录态会保存在 `data/browser-profiles/` 中长期复用：
 

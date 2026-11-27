@@ -37,5 +37,6 @@ seed('config.yaml', () => {
   config.setIn(['outbox', 'observeMode'], true)
   config.setIn(['dashboard', 'enabled'], false)
   config.setIn(['platforms', 'bilibili', 'pollInboundSeconds'], 0)
+  config.setIn(['platforms', 'qq', 'mode'], 'official_v2')
   return config.toString()
 })

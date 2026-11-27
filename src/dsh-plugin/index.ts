@@ -65,7 +65,7 @@ function resolvePluginConfig(config: Config): AppConfig {
 
 export function apply(ctx: Context, config: Config): void {
   const appConfig = resolvePluginConfig(config)
-  const personaConfig = loadPersonaConfig(appConfig.persona.file)
+  const personaConfig = loadPersonaConfig(appConfig.persona.file, appConfig.persona.overrides)
   const store = new LivingStore(appConfig.storage.sqlitePath)
   const personaEngine = new PersonaEngine(personaConfig, appConfig)
   const browserManager = new BrowserManager(

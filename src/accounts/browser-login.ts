@@ -22,38 +22,80 @@ const qrSelectors: Record<BrowserAccountPlatform, string> = {
   douyin: 'img[alt*="扫码"], img[alt*="二维码"], [class*="qrcode" i] canvas, [class*="qrcode" i] img',
 }
 
+type ManualVerification = {
+  onRequired: () => void
+  confirmed: () => boolean
+}
+
 export async function scanBrowserLogin(
   platform: BrowserAccountPlatform,
   page: Page,
   onQr: (image: Buffer) => void,
   signal: AbortSignal,
+  manualVerification?: ManualVerification,
 ): Promise<BrowserLoginResult> {
   const url = BROWSER_LOGIN_URLS[platform]
   await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 15_000 })
   const signedIn = async () => hasLoginCookies(platform, await page.context().cookies([url]))
-  if (await signedIn()) return 'saved'
+  if (!manualVerification && await signedIn()) return 'saved'
   const challenged = async () => /验证码|安全验证|异常访问|请完成验证|人机验证|verify|captcha/i.test(await page.title())
-  if (await challenged()) return 'challenge'
-  if (platform === 'douyin') {
+  const initialChallenge = await challenged()
+  if (initialChallenge && !manualVerification) return 'challenge'
+  if (platform === 'douyin' && !initialChallenge) {
     await page.getByText('登录', { exact: true }).first().click({ timeout: 4000 }).catch(() => undefined)
     const qrTab = page.getByText('扫码登录', { exact: true }).first()
     if (await qrTab.isVisible().catch(() => false)) await qrTab.click({ timeout: 1500 }).catch(() => undefined)
   }
 
-  const deadline = Date.now() + 150_000
+  const startedAt = Date.now()
+  let deadline = startedAt + (manualVerification ? 600_000 : 150_000)
+  let waitingForVerification = false
+  const requireVerification = () => {
+    if (waitingForVerification) return
+    waitingForVerification = true
+    deadline = Date.now() + 10 * 60_000
+    manualVerification?.onRequired()
+  }
   let lastQr: Buffer | undefined
   while (!signal.aborted && Date.now() < deadline) {
-    if (await signedIn()) return 'saved'
+    const hasSession = await signedIn()
+    if (!manualVerification && hasSession) return 'saved'
     const location = new URL(page.url())
     const home = new URL(url)
-    if (location.protocol !== 'https:' || location.hostname !== home.hostname || await challenged()) return 'challenge'
+    const officialHost = location.hostname === home.hostname ||
+      (platform === 'douyin' && location.hostname.endsWith('.douyin.com'))
+    if (location.protocol !== 'https:' || !officialHost) {
+      if (!manualVerification) return 'challenge'
+      requireVerification()
+      await pause(1500, undefined, { signal })
+      continue
+    }
+    const challenge = await challenged()
+    if (!manualVerification && challenge) return 'challenge'
     const qr = page.locator(qrSelectors[platform]).first()
-    if (await qr.isVisible().catch(() => false)) {
+    const qrVisible = await qr.isVisible().catch(() => false)
+    if (manualVerification) {
+      const awaitingCode = (waitingForVerification || hasSession || Boolean(lastQr)) &&
+        await page.getByText(/短信验证码|手机验证码|验证手机号|请完成安全验证/).first().isVisible().catch(() => false)
+      if (challenge || awaitingCode || hasSession || (!qrVisible && (lastQr || Date.now() - startedAt > 15_000))) {
+        requireVerification()
+      }
+      if (waitingForVerification) {
+        if (hasSession && !challenge && !awaitingCode && manualVerification.confirmed()) return 'saved'
+        await pause(1500, undefined, { signal })
+        continue
+      }
+    }
+    if (qrVisible) {
       const bounds = await qr.boundingBox({ timeout: 1500 }).catch(() => null)
       if (bounds && bounds.width >= 85 && bounds.width <= 310 && Math.abs(bounds.width - bounds.height) < 30) {
         if (platform === 'douyin' && !(await qr.evaluate((element) =>
           /扫码|扫一扫|二维码/.test(element.closest('[role="dialog"], [class*="login" i]')?.textContent ?? ''),
-        ).catch(() => false))) return 'unavailable'
+        ).catch(() => false))) {
+          if (!manualVerification) return 'unavailable'
+          requireVerification()
+          continue
+        }
         const image = await qr.screenshot({ type: 'png', timeout: 2500 }).catch(() => null)
         if (image && !signal.aborted && !lastQr?.equals(image)) {
           lastQr = image
@@ -61,7 +103,7 @@ export async function scanBrowserLogin(
         }
       }
     }
-    if (!lastQr && Date.now() - (deadline - 150_000) > 15_000) return 'unavailable'
+    if (!manualVerification && !lastQr && Date.now() - startedAt > 15_000) return 'unavailable'
     await pause(1500, undefined, { signal })
   }
   return 'expired'

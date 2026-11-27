@@ -104,13 +104,19 @@ async function handleRequest(
     }
     const session = dialogues && pathname.match(/^\/api\/dialogues\/([A-Za-z0-9_-]{1,160})$/)?.[1]
     if (dialogues && session && req.method === 'GET') {
-      const rawBefore = new URL(req.url ?? '/', 'http://127.0.0.1').searchParams.get('before')
+      const params = new URL(req.url ?? '/', 'http://127.0.0.1').searchParams
+      const rawBefore = params.get('before')
       const before = rawBefore === null ? undefined : Number(rawBefore)
       if (before !== undefined && (!Number.isSafeInteger(before) || before < 0)) {
         sendJson(res, 400, { error: '消息位置无效。' })
         return
       }
-      sendJson(res, 200, await dialogues.messages(session, before))
+      const query = params.get('q') ?? ''
+      if (query.length > 120) {
+        sendJson(res, 400, { error: '查找文字最多 120 个字符。' })
+        return
+      }
+      sendJson(res, 200, await dialogues.messages(session, before, query))
       return
     }
     if (dialogues && session && req.method === 'POST') {
@@ -124,7 +130,47 @@ async function handleRequest(
       return
     }
     if (req.method === 'GET' && pathname === '/api/accounts') {
-      sendJson(res, 200, setup.status())
+      sendJson(res, 200, await setup.liveStatus())
+      return
+    }
+    if (req.method === 'GET' && pathname === '/api/companion') {
+      sendJson(res, 200, setup.companion.overview())
+      return
+    }
+    if (req.method === 'GET' && pathname === '/api/memories') {
+      const query = new URL(req.url ?? '/', origin).searchParams.get('q') ?? ''
+      sendJson(res, 200, { memories: setup.companion.memories(query) })
+      return
+    }
+    const companionSection = pathname.match(/^\/api\/companion\/(persona|laya|qzone|speech|features|sticker-labels|model-key)$/)?.[1] as
+      'persona' | 'laya' | 'qzone' | 'speech' | 'features' | 'sticker-labels' | 'model-key' | undefined
+    const memoryChange = pathname.match(/^\/api\/memories\/(\d+)\/(edit|delete)$/)
+    if (req.method === 'POST' && (companionSection || pathname === '/api/memories' || memoryChange)) {
+      if (!isSameOriginJson(req, origin)) {
+        sendJson(res, 403, { error: '请从伴侣面板提交。' })
+        return
+      }
+      const fields = await readFields(req)
+      try {
+        if (companionSection) {
+          setup.companion.save(companionSection, fields)
+          sendJson(res, 200, { saved: true })
+        } else if (memoryChange) {
+          const id = Number(memoryChange[1])
+          if (memoryChange[2] === 'edit') {
+            const memory = setup.companion.editMemory(id, fields)
+            sendJson(res, memory ? 200 : 404, memory ? { memory } : { error: '这条记忆已经删除或不存在。' })
+          } else {
+            const deleted = setup.companion.deleteMemory(id)
+            sendJson(res, deleted ? 200 : 404, deleted ? { deleted } : { error: '这条记忆已经删除或不存在。' })
+          }
+        } else {
+          sendJson(res, 201, { memory: setup.companion.addMemory(fields) })
+        }
+      } catch (error) {
+        const detail = (error as NodeJS.ErrnoException).code ? '无法保存本机设置。' : (error as Error).message
+        sendJson(res, 400, { error: detail })
+      }
       return
     }
     if (pathname === '/api/preferences' && (req.method === 'GET' || req.method === 'POST')) {
@@ -172,7 +218,7 @@ async function handleRequest(
       else sendJson(res, 409, { error: '已有微信授权或扫码操作进行中。' })
       return
     }
-    const match = pathname.match(/^\/api\/accounts\/(qq|bilibili|douyin)\/(save|login|verify|remote-login|remote-cancel|pair)$/)
+    const match = pathname.match(/^\/api\/accounts\/(qq|bilibili|douyin)\/(save|contact|login|verify|remote-login|remote-cancel|remote-confirm|pair)$/)
     if (!match || req.method !== 'POST') {
       sendJson(res, 404, { error: '找不到这项账号操作。' })
       return
@@ -184,6 +230,15 @@ async function handleRequest(
     const [, platform, action] = match
     if (!isAccountPlatform(platform)) return
     const fields = await readFields(req)
+    if (action === 'contact') {
+      try {
+        sendJson(res, 200, setup.saveContacts(platform, fields))
+      } catch (error) {
+        const detail = (error as NodeJS.ErrnoException).code ? '无法保存联系人设置。' : (error as Error).message
+        sendJson(res, 400, { error: detail })
+      }
+      return
+    }
     if (platform === 'qq') {
       const grantError = { error: '请输入仍有效且未使用的终端授权码。' }
       if (action === 'save') {
@@ -212,6 +267,9 @@ async function handleRequest(
     } else if (action === 'remote-cancel') {
       setup.cancelRemoteLogin(platform)
       sendJson(res, 200, { ok: true })
+    } else if (action === 'remote-confirm') {
+      const accepted = platform === 'douyin' && setup.confirmDouyinLogin()
+      sendJson(res, accepted ? 202 : 409, accepted ? { accepted } : { error: '当前没有等待确认的抖音登录。' })
     } else if (action === 'pair') {
       sendJson(res, 404, { error: '该平台无需 QQ 绑定码。' })
     } else if (action === 'login') {

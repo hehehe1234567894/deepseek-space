@@ -6,7 +6,8 @@ import path from 'node:path'
 import readline from 'node:readline/promises'
 import { fileURLToPath } from 'node:url'
 import { Writable } from 'node:stream'
-import { ACCOUNT_FIELDS, isAccountPlatform, issueQqPanelGrant, loadAccountPanelToken, setDialogueSending, readDialogueSending } from './accounts/account-settings.js'
+import { ACCOUNT_FIELDS, isAccountPlatform, issueQqPanelGrant, loadAccountPanelToken, readAccountSettings, saveAccountSettings, setOneBotBridge, setDialogueSending, readDialogueSending } from './accounts/account-settings.js'
+import { deployLocalNapCat, startBundledNapCat } from './accounts/napcat-deployment.js'
 import { HarnessDialogues } from './accounts/harness-dialogues.js'
 import { AccountSetup } from './accounts/account-setup.js'
 import { loadAccountOverlay } from './accounts/account-overlay.js'
@@ -35,9 +36,17 @@ function cliUsage(command: string, args = ''): string {
   return `npm run ${command}${args ? ' -- ' + args : ''}`
 }
 
+function launchBundledNapCat(configPath: string): void {
+  if (process.env.DSH_SPACE_DEPLOYMENT === 'container') return
+  void startBundledNapCat(configPath, path.join(REPO_ROOT, 'deploy', 'run-napcat-local.sh')).catch(() => {
+    logger.warn('本机 NapCat 未能自动启动，请检查本机容器或运行目录。')
+  })
+}
+
 async function cmdDaemon(args: string[]): Promise<void> {
-  const configPath = readFlag(args, '--config')
+  const configPath = resolveConfigFile(readFlag(args, '--config'), REPO_ROOT)
   const daemon = new CompanionDaemon({ configPath })
+  launchBundledNapCat(configPath)
 
   const shutdown = async (signal: string) => {
     logger.info(`Received ${signal}, shutting down...`)
@@ -54,6 +63,7 @@ async function cmdDaemon(args: string[]): Promise<void> {
 async function cmdWeb(args: string[]): Promise<void> {
   const configPath = resolveConfigFile(readFlag(args, '--config'), REPO_ROOT)
   const config = loadAppConfig(configPath, REPO_ROOT)
+  launchBundledNapCat(configPath)
   const patchPath = path.join(REPO_ROOT, 'cordis.patch.yml')
   const dshBin = config.dsh.cliPath ?? resolveHarnessCli()
   const configFlag = args.indexOf('--config')
@@ -65,6 +75,7 @@ async function cmdWeb(args: string[]): Promise<void> {
     stdio: 'inherit',
     env: {
       ...process.env,
+      DEEPSEEK_API_KEY: config.dsh.deepSeekApiKey || process.env.DEEPSEEK_API_KEY,
       DSH_HOME: config.dsh.dshHome,
       DSH_SPACE_DAEMON_CONFIG: configPath,
     },
@@ -138,7 +149,7 @@ async function cmdRoam(args: string[]): Promise<void> {
 async function cmdDoctor(args: string[]): Promise<void> {
   const configPath = readFlag(args, '--config')
   const config = loadAppConfig(configPath, REPO_ROOT)
-  const persona = loadPersonaConfig(config.persona.file)
+  const persona = loadPersonaConfig(config.persona.file, config.persona.overrides)
   const store = new LivingStore(config.storage.sqlitePath)
   const browser = new BrowserManager(config.storage.browserProfilesDir, config.browser)
 
@@ -155,7 +166,7 @@ async function cmdDoctor(args: string[]): Promise<void> {
       dshCliInstalled: fs.existsSync(dshBin),
       chromeBinaryExists: fs.existsSync(config.browser.executablePath),
       chromePath: config.browser.executablePath,
-      deepseekApiKeyConfigured: Boolean(process.env.DEEPSEEK_API_KEY),
+      deepseekApiKeyConfigured: Boolean(config.dsh.deepSeekApiKey),
       personaName: persona.identity.name,
       sqlitePath: config.storage.sqlitePath,
       memoriesCount: store.listMemories(1000).length,
@@ -204,7 +215,7 @@ async function cmdDashboard(args: string[]): Promise<void> {
   const portOverride = readFlag(args, '--port')
   const hostOverride = readFlag(args, '--host')
   const config = loadAppConfig(configPath, REPO_ROOT)
-  const persona = loadPersonaConfig(config.persona.file)
+  const persona = loadPersonaConfig(config.persona.file, config.persona.overrides)
   const store = new LivingStore(config.storage.sqlitePath)
 
   const server = new DashboardServer({
@@ -227,9 +238,118 @@ async function cmdDashboard(args: string[]): Promise<void> {
   process.on('SIGTERM', () => void shutdown())
 }
 
+async function withAccountInput(work: (ask: (label: string, secret?: boolean) => Promise<string>) => Promise<void>): Promise<void> {
+  if (!process.stdin.isTTY) throw new Error('请在本机交互终端填写账号设置。')
+  let muted = false
+  const output = new Writable({
+    write(chunk, _encoding, done) {
+      if (muted) done()
+      else process.stderr.write(chunk, done)
+    },
+  })
+  const input = readline.createInterface({ input: process.stdin, output, terminal: true })
+  try {
+    await work(async (label, secret = false) => {
+      if (!secret) return input.question(label + ' > ')
+      process.stderr.write(label + '（隐藏输入） > ')
+      muted = true
+      try {
+        return await input.question('')
+      } finally {
+        muted = false
+        process.stderr.write('\n')
+      }
+    })
+  } finally {
+    input.close()
+  }
+}
+
+async function cmdQqSetup(configPath: string, args: string[]): Promise<void> {
+  const { platforms: { qq }, owner } = loadAppConfig(configPath)
+  if (args.includes('--if-unconfigured')) {
+    const settings = readAccountSettings(configPath, 'qq')
+    if (Object.keys(settings).length || owner.channels.qq || qq.officialAppId ||
+        (qq.mode === 'onebot_v11' && (qq.onebotWsUrl || qq.onebotHttpUrl || qq.onebotReverseWsPort))) return
+  }
+  const requested = args[0]?.startsWith('--') ? undefined : args[0]
+  if (requested && !['napcat', 'external', 'official'].includes(requested)) {
+    throw new Error('可用方式为 napcat、external 或 official。')
+  }
+  const existingOwner = qq.mode === 'onebot_v11' ? owner.channels.qq : ''
+  const explicitOwner = readFlag(args, '--owner-qq')
+  const explicitUrl = readFlag(args, '--url')
+  const validateOwner = (input: string | undefined) => {
+    const candidate = input?.trim() || existingOwner
+    if (!/^\d{3,20}$/.test(candidate)) throw new Error('请输入用来私聊伴侣的 QQ 号，或使用 --owner-qq。')
+    return candidate
+  }
+  const configure = (mode: string, ownerId?: string, url = '', token = '') => {
+    if (mode === 'official') {
+      saveAccountSettings(configPath, 'qq', { mode: 'official_v2' })
+      process.stderr.write('已选择官方 QQ Bot。可在账号面板填写 AppID、AppSecret 和回调端口。\n')
+    } else if (mode === 'external') {
+      setOneBotBridge(configPath, url, token, undefined, validateOwner(ownerId))
+      process.stderr.write('已保存外部 OneBot 地址和主人 QQ 号。伴侣启动时读取。\n')
+    } else if (mode === 'napcat') {
+      const account = validateOwner(ownerId)
+      const deployment = deployLocalNapCat(configPath, readFlag(args, '--image'))
+      setOneBotBridge(configPath, deployment.wsUrl, deployment.accessToken, 'docker', account)
+      process.stderr.write(`OneBot 和主人 QQ 号已设置。打开 ${deployment.webUi} 扫码授权。本机登录令牌文件 ${deployment.tokenFile}。\n`)
+    } else {
+      throw new Error('可用方式为 napcat、external 或 official。')
+    }
+  }
+  if (requested === 'official' || (!requested && !process.stdin.isTTY)) {
+    configure('official')
+    return
+  }
+  if (!process.stdin.isTTY) {
+    configure(requested ?? 'official', explicitOwner, explicitUrl)
+    return
+  }
+  await withAccountInput(async (ask) => {
+    while (true) {
+      const option = requested === 'napcat' ? '1' : requested === 'external' ? '2'
+        : await ask('QQ 接入选项：1 本机部署 NapCat · 2 接入已有 NapCat / OneBot · 3 官方 QQ Bot（默认）')
+      const choice = option.trim()
+      if (!choice || choice === '3') {
+        configure('official')
+        return
+      }
+      if (choice !== '1' && choice !== '2') {
+        process.stderr.write('请输入 1、2 或 3。\n')
+        continue
+      }
+      try {
+        const account = validateOwner(explicitOwner ?? await ask(existingOwner
+          ? '给伴侣发私聊的主人 QQ 号（留空保留已绑定号码）'
+          : '给伴侣发私聊的主人 QQ 号'))
+        if (choice === '1') configure('napcat', account)
+        else {
+          const url = explicitUrl ?? await ask('OneBot 正向 WebSocket 地址')
+          const address = new URL(url.trim())
+          const maySendToken = address.protocol === 'wss:' ||
+            (address.protocol === 'ws:' && ['localhost', '127.0.0.1', '[::1]'].includes(address.hostname))
+          const token = maySendToken ? await ask('OneBot 访问令牌（可留空）', true) : ''
+          configure('external', account, url, token)
+        }
+        return
+      } catch (error) {
+        if (requested) throw error
+        process.stderr.write((error as Error).message + '\n')
+      }
+    }
+  })
+}
+
 async function cmdAccounts(args: string[]): Promise<void> {
   const configPath = resolveConfigFile(readFlag(args, '--config'), REPO_ROOT)
   const [action = 'status', platform] = args
+  if (action === 'setup-qq') {
+    await cmdQqSetup(configPath, args.slice(1))
+    return
+  }
   const setup = new AccountSetup(configPath)
   if (action === 'dialogues') {
     if (platform === 'on' || platform === 'off') setDialogueSending(configPath, platform === 'on')
@@ -255,6 +375,7 @@ async function cmdAccounts(args: string[]): Promise<void> {
     const virtualIp = readFlag(args, '--easytier-ip')
     const overlay = virtualIp ? loadAccountOverlay(virtualIp, readFlag(args, '--tls-cert'), readFlag(args, '--tls-key')) : undefined
     const panel = await startAccountServer(setup, { port, token: access.token, overlay, dialogues: new HarnessDialogues(configPath, resolveHarnessWorkspace(REPO_ROOT)) })
+    launchBundledNapCat(configPath)
     process.stderr.write('账号绑定面板 ' + panel.url + '\n')
     process.stderr.write('登录用户名 accounts。令牌来源 ' + (access.file ?? 'DSH_SPACE_ACCOUNTS_TOKEN') + '\n')
     const close = () => { void panel.close() }
@@ -278,40 +399,18 @@ async function cmdAccounts(args: string[]): Promise<void> {
       return
     }
     if (!isAccountPlatform(action)) {
-      throw new Error('用法 ' + cliUsage('accounts', '<status|web|qq|qq-panel-code|pair-qq|bilibili|douyin|verify|dialogues>'))
+      throw new Error('用法 ' + cliUsage('accounts', '<status|web|qq|setup-qq|qq-panel-code|pair-qq|bilibili|douyin|verify|dialogues>'))
     }
-    if (!process.stdin.isTTY) throw new Error('请在本机交互终端填写账号设置。')
-    let muted = false
-    const output = new Writable({
-      write(chunk, _encoding, done) {
-        if (muted) done()
-        else process.stderr.write(chunk, done)
-      },
-    })
-    const input = readline.createInterface({ input: process.stdin, output, terminal: true })
-    try {
+    await withAccountInput(async (ask) => {
       const fields: Record<string, string> = {}
       process.stderr.write('留空保留现有设置。\n')
       for (const field of ACCOUNT_FIELDS[action]) {
-        if (!field.secret) {
-          fields[field.key] = await input.question(field.label + ' > ')
-          continue
-        }
-        process.stderr.write(field.label + '（隐藏输入） > ')
-        muted = true
-        try {
-          fields[field.key] = await input.question('')
-        } finally {
-          muted = false
-          process.stderr.write('\n')
-        }
+        fields[field.key] = await ask(field.label, field.secret)
       }
       process.stderr.write(setup.save(action, fields)
         ? '账号设置已写入本机。运行中的伴侣重启后读取新设置。\n'
         : '没有填写新的设置。\n')
-    } finally {
-      input.close()
-    }
+    })
   } finally {
     await setup.close()
   }

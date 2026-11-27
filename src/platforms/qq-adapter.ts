@@ -2,6 +2,7 @@ import crypto, { randomUUID } from 'node:crypto'
 import http from 'node:http'
 import WebSocket, { WebSocketServer } from 'ws'
 import type { BrowserManager } from '../browser/browser-manager.js'
+import { isWav, MAX_VOICE_BYTES, readLimitedResponse } from '../life/speech.js'
 import { createLogger } from '../logger.js'
 import type { AppConfig, HealthAlert, InboundSocialEvent, OutboundPayload } from '../types.js'
 import type {
@@ -41,7 +42,7 @@ export class QQAdapter implements SocialPlatformAdapter {
   private readonly listenInbound: boolean
   private ws: WebSocket | null = null
   private reverseWss: WebSocketServer | null = null
-  private readonly pendingOneBotSends = new Map<string, (payload?: Record<string, unknown>) => void>()
+  private readonly pendingOneBotRequests = new Map<string, (payload?: Record<string, unknown>) => void>()
   private readonly reverseClients = new Set<WebSocket>()
   private officialWebhookServer: http.Server | null = null
   private readonly lastOfficialInboundByOpenid = new Map<
@@ -61,6 +62,7 @@ export class QQAdapter implements SocialPlatformAdapter {
     private readonly deps: QQAdapterDeps = {},
   ) {
     this.meta.supportsStickers = config.platforms.qq.mode === 'onebot_v11'
+    this.meta.supportsVoice = config.platforms.qq.mode === 'onebot_v11'
     this.fetchFn = deps.fetchFn ?? fetch
     this.WebSocketCtor = deps.WebSocketCtor ?? WebSocket
     this.listenInbound = deps.listenInbound ?? true
@@ -88,7 +90,7 @@ export class QQAdapter implements SocialPlatformAdapter {
 
   async stop(): Promise<void> {
     this.stopped = true
-    for (const settle of this.pendingOneBotSends.values()) settle()
+    for (const settle of this.pendingOneBotRequests.values()) settle()
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer)
       this.reconnectTimer = null
@@ -328,7 +330,7 @@ export class QQAdapter implements SocialPlatformAdapter {
     }
 
     if (typeof payload.echo === 'string') {
-      this.pendingOneBotSends.get(payload.echo)?.(payload)
+      this.pendingOneBotRequests.get(payload.echo)?.(payload)
       return
     }
 
@@ -405,6 +407,8 @@ export class QQAdapter implements SocialPlatformAdapter {
       text: finalText,
       ...(parsed.authoredText !== undefined ? { authoredText: parsed.authoredText } : {}),
       imageUrls: parsed.imageUrls,
+      ...(parsed.stickerImageUrls ? { stickerImageUrls: parsed.stickerImageUrls } : {}),
+      ...(parsed.voiceMessage ? { voiceMessage: true, voiceFileIds: parsed.voiceFileIds } : {}),
       rawId: payload.message_id !== undefined ? String(payload.message_id) : undefined,
       receivedAt: new Date().toISOString(),
     }
@@ -566,6 +570,61 @@ export class QQAdapter implements SocialPlatformAdapter {
     return this.sendOneBotPrivateMessage(umo, targetId, payload)
   }
 
+  private oneBotSocket(): WebSocket | undefined | null {
+    return this.ws?.readyState === WebSocket.OPEN ? this.ws : this.getOpenReverseClient()
+  }
+
+  private requestOneBot(
+    socket: WebSocket, action: string, params: Record<string, unknown>,
+  ): Promise<Record<string, unknown> | undefined> {
+    const echo = randomUUID()
+    return new Promise((resolve) => {
+      const settle = (reply?: Record<string, unknown>) => {
+        clearTimeout(timer)
+        this.pendingOneBotRequests.delete(echo)
+        resolve(reply)
+      }
+      const timer = setTimeout(settle, 6_000)
+      this.pendingOneBotRequests.set(echo, settle)
+      try {
+        socket.send(JSON.stringify({ action, params, echo }), (error) => {
+          if (error) settle()
+        })
+      } catch {
+        settle()
+      }
+    })
+  }
+
+  async readVoice(file: string): Promise<Buffer | undefined> {
+    const { mode, onebotHttpUrl, onebotAccessToken } = this.config.platforms.qq
+    if (mode !== 'onebot_v11' || !/^[A-Za-z0-9_+.-]{1,250}={0,2}$/.test(file) || file.includes('..')) return undefined
+    const params = { file, out_format: 'wav' }
+    const maxEncodedBytes = Math.ceil(MAX_VOICE_BYTES / 3) * 4
+    try {
+      const socket = this.oneBotSocket()
+      let reply: Record<string, unknown> | undefined
+      if (socket) {
+        reply = await this.requestOneBot(socket, 'get_record', params)
+      } else if (onebotHttpUrl) {
+        const headers: Record<string, string> = { 'content-type': 'application/json' }
+        if (onebotAccessToken) headers.Authorization = 'Bearer ' + onebotAccessToken
+        const response = await this.fetchFn(onebotHttpUrl.replace(/\/$/, '') + '/get_record', {
+          method: 'POST', headers, body: JSON.stringify(params), redirect: 'error', signal: AbortSignal.timeout(6_000),
+        })
+        const body = await readLimitedResponse(response, maxEncodedBytes + 8192)
+        if (body) reply = JSON.parse(body.toString())
+      }
+      if (!reply || (reply.retcode !== 0 && reply.status !== 'ok')) return undefined
+      const encoded = (reply.data as { base64?: unknown } | undefined)?.base64
+      if (typeof encoded !== 'string' || encoded.length > maxEncodedBytes) return undefined
+      const bytes = Buffer.from(encoded, 'base64')
+      return bytes.length <= MAX_VOICE_BYTES && isWav(bytes) ? bytes : undefined
+    } catch {
+      return undefined
+    }
+  }
+
   private async sendOneBotPrivateMessage(
     umo: string,
     targetId: string,
@@ -573,7 +632,10 @@ export class QQAdapter implements SocialPlatformAdapter {
   ): Promise<SendMessageResult> {
     const { onebotHttpUrl, onebotAccessToken } = this.config.platforms.qq
     const image = payload.stickerMedia ?? payload.imageUrl
-    const message = image
+    const voice = payload.voiceMedia
+    const message = voice
+      ? [{ type: 'record', data: { file: voice } }]
+      : image
       ? [
           ...(payload.text ? [{ type: 'text', data: { text: payload.text } }] : []),
           { type: 'image', data: { file: image } },
@@ -581,7 +643,7 @@ export class QQAdapter implements SocialPlatformAdapter {
       : payload.text
 
     const userId: string | number = /^\d+$/.test(targetId) ? Number(targetId) : targetId
-    const params = { user_id: userId, message, ...(!image ? { auto_escape: true } : {}) }
+    const params = { user_id: userId, message, ...(!image && !voice ? { auto_escape: true } : {}) }
 
     if (onebotHttpUrl) {
       const headers: Record<string, string> = { 'content-type': 'application/json' }
@@ -633,43 +695,26 @@ export class QQAdapter implements SocialPlatformAdapter {
       }
     }
 
-    const outboundWs =
-      this.ws && this.ws.readyState === WebSocket.OPEN ? this.ws : this.getOpenReverseClient()
+    const outboundWs = this.oneBotSocket()
     if (outboundWs) {
       if (!payload.requireAcknowledgement) {
         outboundWs.send(JSON.stringify({ action: 'send_private_msg', params }))
         return { ok: true, platform: 'qq', umo, status: 'sent' }
       }
 
-      const echo = randomUUID()
-      return await new Promise<SendMessageResult>((resolve) => {
-        const settle = (reply?: Record<string, unknown>) => {
-          clearTimeout(timer)
-          this.pendingOneBotSends.delete(echo)
-          const status = reply?.status
-          const retcode = reply?.retcode
-          const rejected = status !== 'async' && retcode !== 1 &&
-            (status === 'failed' || (typeof retcode === 'number' && retcode >= 100))
-          if (!rejected && status !== 'async' && retcode !== 1 && (retcode === 0 || status === 'ok')) {
-            const messageId = (reply?.data as { message_id?: number | string } | undefined)?.message_id
-            resolve({ ok: true, platform: 'qq', umo, status: 'sent',
-              ...(messageId !== undefined ? { messageId: String(messageId) } : {}) })
-          } else {
-            resolve({ ok: false, platform: 'qq', umo, status: 'error',
-              certainty: rejected ? 'not_sent' : 'unknown',
-              error: rejected ? 'OneBot rejected the message.' : 'OneBot did not acknowledge the message.' })
-          }
-        }
-        const timer = setTimeout(settle, 6000)
-        this.pendingOneBotSends.set(echo, settle)
-        try {
-          outboundWs.send(JSON.stringify({ action: 'send_private_msg', params, echo }), (error) => {
-            if (error) settle()
-          })
-        } catch {
-          settle()
-        }
-      })
+      const reply = await this.requestOneBot(outboundWs, 'send_private_msg', params)
+      const status = reply?.status
+      const retcode = reply?.retcode
+      const rejected = status !== 'async' && retcode !== 1 &&
+        (status === 'failed' || (typeof retcode === 'number' && retcode >= 100))
+      if (!rejected && status !== 'async' && retcode !== 1 && (retcode === 0 || status === 'ok')) {
+        const messageId = (reply?.data as { message_id?: number | string } | undefined)?.message_id
+        return { ok: true, platform: 'qq', umo, status: 'sent',
+          ...(messageId !== undefined ? { messageId: String(messageId) } : {}) }
+      }
+      return { ok: false, platform: 'qq', umo, status: 'error',
+        certainty: rejected ? 'not_sent' : 'unknown',
+        error: rejected ? 'OneBot rejected the message.' : 'OneBot did not acknowledge the message.' }
     }
 
     return {
@@ -1040,8 +1085,14 @@ function formatQqFace(faceId: string): string {
 export function parseOneBotMessage(
   message: unknown,
   rawFallback = '',
-): { text: string; imageUrls: string[]; replyToMessageId?: string; authoredText?: string } {
+): {
+  text: string; imageUrls: string[]; stickerImageUrls?: string[]; replyToMessageId?: string; authoredText?: string
+  voiceMessage?: boolean; voiceFileIds?: string[]
+} {
   const imageUrls: string[] = []
+  const stickerImageUrls: string[] = []
+  const voiceFileIds: string[] = []
+  let voiceMessage = false
   let replyToMessageId: string | undefined
 
   if (Array.isArray(message)) {
@@ -1062,9 +1113,12 @@ export function parseOneBotMessage(
         }
       } else if (item.type === 'mface') {
         const url = item.data?.url
-        if (typeof url === 'string' && url) imageUrls.push(url)
+        if (typeof url === 'string' && url) {
+          imageUrls.push(url)
+          stickerImageUrls.push(url)
+        }
         const summary = typeof item.data?.summary === 'string' ? item.data.summary.trim() : ''
-        textParts.push(`[表情包: ${summary || '市场表情'}]`)
+        textParts.push('[表情包: ' + (summary.slice(0, 80) || '市场表情') + ']')
       } else if (item.type === 'face') {
         const faceId = item.data?.id !== undefined ? String(item.data.id) : ''
         if (faceId) textParts.push(formatQqFace(faceId))
@@ -1072,7 +1126,10 @@ export function parseOneBotMessage(
         const refId = item.data?.id !== undefined ? String(item.data.id).trim() : ''
         if (refId) replyToMessageId = refId
       } else if (item.type === 'record') {
+        voiceMessage = true
         const asrText = typeof item.data?.text === 'string' ? item.data.text.trim() : ''
+        const file = item.data?.file_id ?? item.data?.file
+        if (!asrText && typeof file === 'string') voiceFileIds.push(file)
         textParts.push(asrText ? `[语音消息: ${asrText}]` : '[语音消息]')
       } else if (item.type === 'forward') {
         textParts.push('[合并转发消息]')
@@ -1095,6 +1152,9 @@ export function parseOneBotMessage(
       text,
       ...(authoredText !== text ? { authoredText } : {}),
       imageUrls,
+      ...(stickerImageUrls.length ? { stickerImageUrls } : {}),
+      ...(voiceMessage ? { voiceMessage: true } : {}),
+      ...(voiceFileIds.length ? { voiceFileIds } : {}),
       ...(replyToMessageId ? { replyToMessageId } : {}),
     }
   }
@@ -1113,7 +1173,21 @@ export function parseOneBotMessage(
 
   const normalized = rawText
     .replace(/\[CQ:face,[^\]]*id=([^,\]]+)[^\]]*\]/g, (_m, id: string) => formatQqFace(id))
-    .replace(/\[CQ:record,[^\]]*\]/g, '[语音消息]')
+    .replace(/\[CQ:mface,([^\]]*)\]/g, (_m, fields: string) => {
+      const url = fields.match(/(?:^|,)url=([^,]*)/)?.[1]
+      if (url) {
+        imageUrls.push(url)
+        stickerImageUrls.push(url)
+      }
+      const summary = fields.match(/(?:^|,)summary=([^,]*)/)?.[1]?.trim().slice(0, 80)
+      return '[表情包: ' + (summary || '市场表情') + ']'
+    })
+    .replace(/\[CQ:record,([^\]]*)\]/g, (_m, fields: string) => {
+      voiceMessage = true
+      const file = fields.match(/(?:^|,)file=([^,]*)/)?.[1]
+      if (file) voiceFileIds.push(file)
+      return '[语音消息]'
+    })
     .replace(/\[CQ:forward,[^\]]*\]/g, '[合并转发消息]')
     .replace(/\[CQ:video,[^\]]*\]/g, '[视频消息]')
     .replace(/\[CQ:[^\]]+\]/g, '')
@@ -1122,6 +1196,9 @@ export function parseOneBotMessage(
   return {
     text: normalized,
     imageUrls,
+    ...(stickerImageUrls.length ? { stickerImageUrls } : {}),
+    ...(voiceMessage ? { voiceMessage: true } : {}),
+    ...(voiceFileIds.length ? { voiceFileIds } : {}),
     ...(replyToMessageId ? { replyToMessageId } : {}),
   }
 }

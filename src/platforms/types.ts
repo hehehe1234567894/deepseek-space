@@ -10,6 +10,7 @@ export interface PlatformMeta {
   displayName: string
   supportsDirectMessage: boolean
   supportsStickers?: boolean
+  supportsVoice?: boolean
   supportsPublicPost: boolean
   supportsRoam: boolean
 }

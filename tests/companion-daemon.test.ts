@@ -315,7 +315,8 @@ describe('CompanionDaemon', () => {
         umo: 'qq:private:10086',
         senderId: '10086',
         text: '你看这只猫',
-        imageUrls: ['https://img.example/cat.jpg'],
+        imageUrls: ['https://img.example/cat.jpg', 'https://img.example/labelled.gif'],
+        stickerImageUrls: ['https://img.example/labelled.gif'],
         receivedAt: nowIso,
       })
       daemon.receiveInboundEvent({

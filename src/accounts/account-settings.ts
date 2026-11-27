@@ -1,7 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import type { RhythmConfig } from '../types.js'
+import type { PersonaOverrides, QQPlatformConfig, RhythmConfig, SpeechConfig } from '../types.js'
+import { localOneBotAddress } from './onebot-status.js'
 
 export type AccountPlatform = 'qq' | 'bilibili' | 'douyin'
 type AccountField = { key: string; label: string; secret?: boolean; options?: Array<{ value: string; label: string }> }
@@ -28,6 +29,11 @@ export const ACCOUNT_FIELDS: Record<AccountPlatform, AccountField[]> = {
 }
 
 export const ACCOUNT_PLATFORMS = Object.keys(ACCOUNT_FIELDS) as AccountPlatform[]
+export const PANEL_CONTACT_FIELDS: Record<AccountPlatform, string[]> = {
+  qq: ['onebotWsUrl'],
+  bilibili: ['ownerUid'],
+  douyin: ['ownerName', 'ownerUid'],
+}
 
 export function isAccountPlatform(value: unknown): value is AccountPlatform {
   return typeof value === 'string' && Object.hasOwn(ACCOUNT_FIELDS, value)
@@ -74,7 +80,7 @@ export function readAccountSettings(configPath: string, platform: AccountPlatfor
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('本机账号设置文件格式无效。')
   const source = parsed as Record<string, unknown>
   const keys = ACCOUNT_FIELDS[platform].map(({ key }) => key)
-  if (platform === 'qq') keys.push('officialOwnerId', 'officialOwnerAppId')
+  if (platform === 'qq') keys.push('officialOwnerId', 'officialOwnerAppId', 'managedNapCat')
   return Object.fromEntries(keys.flatMap((key) =>
     typeof source[key] === 'string' ? [[key, source[key]]] : [],
   ))
@@ -124,6 +130,76 @@ export function saveAccountSettings(
   return true
 }
 
+export function savePanelContacts(
+  configPath: string,
+  platform: AccountPlatform,
+  fields: Record<string, unknown>,
+  qq: QQPlatformConfig,
+): { tokenCleared: boolean } {
+  const keys = Object.keys(fields)
+  if (!keys.length || keys.some((key) => !PANEL_CONTACT_FIELDS[platform].includes(key))) {
+    throw new Error('面板只接受联系人和本机 OneBot 地址。')
+  }
+  const patch = validateAccountPatch(platform, fields)
+  for (const key of keys) {
+    if (key !== 'onebotWsUrl') patch[key] ??= ''
+  }
+  if (platform !== 'qq') {
+    updateAccount(configPath, platform, patch)
+    return { tokenCleared: false }
+  }
+
+  const file = accountFile(configPath, 'qq')
+  return withAccountLock(file, () => {
+    const current = readAccountSettings(configPath, 'qq')
+    if ((current.mode ?? qq.mode) !== 'onebot_v11') throw new Error('请先选择 OneBot 接入。')
+    const address = localOneBotAddress(patch.onebotWsUrl ?? '')
+    const previous = localOneBotAddress(current.onebotWsUrl ?? qq.onebotWsUrl)
+    const changed = Boolean(address && address.href !== previous?.href)
+    if (address) patch.onebotWsUrl = address.href
+    if (changed) {
+      patch.onebotAccessToken = ''
+      patch.managedNapCat = ''
+    }
+    if (Object.keys(patch).length) writePrivateJson(file, { ...current, ...patch })
+    return { tokenCleared: changed && Boolean(current.onebotAccessToken ?? qq.onebotAccessToken) }
+  })
+}
+
+export function setOneBotBridge(
+  configPath: string,
+  endpoint: string,
+  accessToken = '',
+  managedNapCat?: 'docker' | 'bubblewrap',
+  ownerId?: string,
+): void {
+  if (ownerId !== undefined && !/^\d{3,20}$/.test(ownerId)) throw new Error('OneBot 主人 QQ 号应为数字。')
+  let url: URL
+  try {
+    url = new URL(endpoint.trim())
+  } catch {
+    throw new Error('外部 OneBot 地址格式无效。')
+  }
+  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
+  if (endpoint.length > 512 || /[\p{Cc}]/u.test(endpoint) ||
+      !['ws:', 'wss:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+    throw new Error('请输入不含账号或令牌的 ws:// 或 wss:// 地址。')
+  }
+  const token = accessToken.trim()
+  if (token && (!/^[!-~]{1,512}$/.test(token) || (url.protocol === 'ws:' && !loopback))) {
+    throw new Error('带令牌的外部 OneBot 请用 wss://，或在本机通过回环地址接入。')
+  }
+  updateAccount(configPath, 'qq', {
+    mode: 'onebot_v11',
+    onebotWsUrl: url.href,
+    onebotHttpUrl: '',
+    onebotReverseWsPort: '0',
+    onebotAccessToken: token,
+    managedNapCat: managedNapCat ?? '',
+    ...(ownerId === undefined ? {} : { ownerId }),
+  })
+}
+
 function updateAccount(configPath: string, platform: AccountPlatform, patch: Record<string, string>): void {
   const file = accountFile(configPath, platform)
   withAccountLock(file, () => {
@@ -140,6 +216,112 @@ function writePrivateJson(file: string, record: object): void {
   } finally {
     fs.rmSync(temporary, { force: true })
   }
+}
+
+interface CompanionPreferences {
+  modelKey?: string
+  persona?: PersonaOverrides
+  laya?: { enabled: boolean; baseUrl?: string; endpointPath?: string; timeoutMs?: number }
+  qzone?: boolean
+  speech?: Partial<SpeechConfig>
+  stickerLabels?: Record<string, string>
+}
+
+export function readCompanionPreferences(configPath: string): CompanionPreferences {
+  const file = path.join(accountDirectory(configPath), 'companion.json')
+  try {
+    const record = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown
+    if (!record || typeof record !== 'object' || Array.isArray(record)) throw new Error()
+    return record as CompanionPreferences
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {}
+    throw new Error('无法读取本机伴侣设置。')
+  }
+}
+
+export function updateCompanionPreferences(
+  configPath: string,
+  section: keyof CompanionPreferences,
+  fields: Record<string, unknown>,
+): void {
+  const file = path.join(accountDirectory(configPath), 'companion.json')
+  withAccountLock(file, () => {
+    const current = readCompanionPreferences(configPath)
+    const text = (field: string, max: number) => {
+      const value = fields[field]
+      if (value === undefined) return ''
+      if (typeof value !== 'string' || value.length > max || /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(value)) {
+        throw new Error('设置内容格式无效或过长。')
+      }
+      return value.trim()
+    }
+    const flag = (field: string) => {
+      if (typeof fields[field] !== 'boolean') throw new Error('开关设置格式无效。')
+      return fields[field]
+    }
+    const serviceAddress = (value: string, localOnly: boolean): string => {
+      let url: URL
+      try { url = new URL(value) } catch { throw new Error('服务地址格式无效。') }
+      const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
+      if (url.username || url.password || url.search || url.hash ||
+          (!local && (localOnly || url.protocol !== 'https:')) || !['http:', 'https:'].includes(url.protocol)) {
+        throw new Error(localOnly ? '请输入本机 Laya 服务地址。' : '请输入 HTTPS 或本机语音服务地址。')
+      }
+      return url.href.replace(/\/+$/, '')
+    }
+    if (section === 'modelKey') {
+      const key = text('apiKey', 512)
+      if (!/^[!-~]+$/.test(key)) throw new Error('请输入有效的 DeepSeek API Key。')
+      current.modelKey = key
+    } else if (section === 'persona') {
+      const name = text('name', 80)
+      const role = text('role', 240)
+      if (!name || !role) throw new Error('请填写名字和角色。')
+      current.persona = {
+        name, role,
+        style: text('style', 2000).split('\n').map((line) => line.trim()).filter(Boolean),
+        coreTraits: text('coreTraits', 2000).split('\n').map((line) => line.trim()).filter(Boolean),
+      }
+    } else if (section === 'laya') {
+      const baseUrl = text('baseUrl', 512)
+      const endpointPath = text('endpointPath', 160)
+      const timeoutMs = fields.timeoutMs
+      if (endpointPath && !/^\/[a-z0-9_/-]+$/i.test(endpointPath) ||
+          typeof timeoutMs !== 'number' || !Number.isInteger(timeoutMs) || timeoutMs < 200 || timeoutMs > 30_000) {
+        throw new Error('请检查 Laya 接口路径和超时设置。')
+      }
+      current.laya = {
+        enabled: flag('enabled'),
+        ...(baseUrl ? { baseUrl: serviceAddress(baseUrl, true) } : {}),
+        ...(endpointPath ? { endpointPath } : {}),
+        timeoutMs,
+      }
+    } else if (section === 'qzone') {
+      current.qzone = flag('enabled')
+    } else if (section === 'stickerLabels') {
+      const id = text('id', 32)
+      if (!/^[a-z0-9_-]{1,32}$/.test(id)) throw new Error('表情包 ID 无效。')
+      const label = text('label', 80).replace(/\s+/g, ' ')
+      const labels = { ...current.stickerLabels }
+      if (label) labels[id] = label
+      else delete labels[id]
+      current.stickerLabels = labels
+    } else {
+      const provider = fields.provider
+      if (provider !== 'deepseek' && provider !== 'openai' && provider !== 'custom') throw new Error('请选择语音供应商。')
+      const baseUrl = provider === 'custom' ? serviceAddress(text('baseUrl', 512), false) : ''
+      const apiKey = text('apiKey', 512)
+      if (apiKey && !/^[!-~]+$/.test(apiKey)) throw new Error('语音 API Key 格式无效。')
+      const sameService = provider === current.speech?.provider && baseUrl === current.speech?.baseUrl
+      current.speech = {
+        provider, baseUrl, enabled: flag('enabled'), replyWithVoice: flag('replyWithVoice'),
+        transcriptionModel: text('transcriptionModel', 100), synthesisModel: text('synthesisModel', 100),
+        voice: text('voice', 80),
+        apiKey: apiKey || (sameService ? current.speech?.apiKey ?? '' : ''),
+      }
+    }
+    writePrivateJson(file, current)
+  })
 }
 
 function withAccountLock<T>(file: string, action: () => T): T {

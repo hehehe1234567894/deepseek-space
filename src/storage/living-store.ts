@@ -229,6 +229,64 @@ export class LivingStore {
     return this.writeMemory(input, false)
   }
 
+  addOwnerMemory(input: NewMemoryInput): MemoryRecord {
+    return this.db.transaction(() => this.writeMemory(input, true))()
+  }
+
+  editOwnerMemory(id: number, input: NewMemoryInput, updatedAt: string): MemoryRecord | null {
+    return this.db.transaction(() => {
+      const row = this.db.prepare('SELECT * FROM memories WHERE id = ? AND retired_at IS NULL')
+        .get(id) as Record<string, unknown> | undefined
+      if (!row) return null
+      const current = mapMemoryRow(row)
+      if (current.updatedAt !== updatedAt) throw new Error('这条记忆已更新，请刷新后再编辑。')
+
+      let idToUpdate = id
+      const now = new Date().toISOString()
+      if (input.content !== current.content || input.category !== current.category) {
+        const duplicate = this.db.prepare(`
+          SELECT id FROM memories
+          WHERE retired_at IS NULL AND category = ? AND content = ? AND umo IS ? AND id != ?
+        `).get(input.category, input.content, row.umo ?? null, id)
+        if (duplicate) throw new Error('已存在相同内容的记忆。')
+        idToUpdate = this.writeMemory({
+          ...input,
+          umo: typeof row.umo === 'string' ? row.umo : undefined,
+        }, true).id
+        this.db.prepare('UPDATE memories SET retired_at = ?, updated_at = ?, replaced_by = ? WHERE id = ?')
+          .run(now, now, idToUpdate, id)
+      }
+      this.db.prepare(`
+        UPDATE memories SET importance = ?, tags_json = ?, updated_at = ?, confirmed_at = ? WHERE id = ?
+      `).run(input.importance ?? current.importance, JSON.stringify(input.tags ?? []), now, now, idToUpdate)
+      this.invalidateRecalledMemory(id)
+      return this.readMemory(idToUpdate)
+    }).immediate()
+  }
+
+  private invalidateRecalledMemory(id: number): void {
+    this.db.prepare(`
+      DELETE FROM kv_state
+      WHERE key GLOB 'conversation_continuation:*' AND EXISTS (
+        SELECT 1 FROM json_each(
+          CASE WHEN json_valid(value_json) THEN value_json ELSE '{}' END, '$.recalledIds'
+        ) WHERE value = ?
+      )
+    `).run(id)
+  }
+
+  retireMemory(id: number): boolean {
+    return this.db.transaction(() => {
+      const now = new Date().toISOString()
+      const result = this.db.prepare(
+        'UPDATE memories SET retired_at = ?, updated_at = ? WHERE id = ? AND retired_at IS NULL',
+      ).run(now, now, id)
+      if (!result.changes) return false
+      this.invalidateRecalledMemory(id)
+      return true
+    })()
+  }
+
   private writeMemory(input: NewMemoryInput, restore: boolean): MemoryRecord {
     const now = new Date().toISOString()
     const importance = Math.max(1, Math.min(10, Math.round(input.importance ?? 5)))
@@ -893,8 +951,22 @@ export class LivingStore {
 
   setConversationContinuation(umo: string, continuation: ConversationContinuation | null): void {
     const key = `conversation_continuation:${umo}`
-    if (continuation) this.setJson(key, continuation)
-    else this.db.prepare('DELETE FROM kv_state WHERE key = ?').run(key)
+    if (!continuation) {
+      this.db.prepare('DELETE FROM kv_state WHERE key = ?').run(key)
+      return
+    }
+    if (!continuation.recalledIds.length) {
+      this.setJson(key, continuation)
+      return
+    }
+    this.db.transaction(() => {
+      const retired = this.db.prepare(`
+        SELECT 1 FROM memories JOIN json_each(?) AS recalled ON memories.id = recalled.value
+        WHERE memories.retired_at IS NOT NULL LIMIT 1
+      `).get(JSON.stringify(continuation.recalledIds))
+      if (retired) this.db.prepare('DELETE FROM kv_state WHERE key = ?').run(key)
+      else this.setJson(key, continuation)
+    }).immediate()
   }
 
   getRoamSessionId(): string | null {

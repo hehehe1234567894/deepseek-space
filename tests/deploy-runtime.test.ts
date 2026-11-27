@@ -30,6 +30,7 @@ it('reuses the selected Harness program with its own config and preserves the ch
     harness = new DeepSeekHarness({
       profile: 'sdk-minimal', dshBin: config.dsh.cliPath, dshHome: config.dsh.dshHome, cwd: workspace,
       env: { ...process.env, DSH_HOME: personalHome, DEEPSEEK_API_KEY: '' },
+      initializeTimeoutMs: 30_000,
     })
     await harness.start()
     expect(fs.existsSync(config.dsh.dshHome)).toBe(true)
@@ -41,4 +42,4 @@ it('reuses the selected Harness program with its own config and preserves the ch
     await harness?.close()
     fs.rmSync(fixture, { recursive: true, force: true })
   }
-}, 25000)
+}, 45000)

@@ -56,6 +56,7 @@ if [ ! -x "$release/deploy/run" ]; then
   fi
 fi
 "$release/deploy/run" --init-only
+"$release/deploy/run" accounts setup-qq --if-unconfigured
 ln -s -- "$release" "$staging/current"
 mv -Tf -- "$staging/current" "$install_root/current"
 if [ ! -L "$command_path" ]; then

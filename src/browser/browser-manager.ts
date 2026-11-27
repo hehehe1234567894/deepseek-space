@@ -90,13 +90,16 @@ export class BrowserManager {
   private async acquireProfileLock(
     platform: PlatformId,
     timeoutMs: number = this.lockTimeoutMs,
+    signal?: AbortSignal,
   ): Promise<void> {
+    signal?.throwIfAborted()
     if (this.ownedLocks.has(platform)) return
     fs.mkdirSync(this.profilesDir, { recursive: true })
     const lockPath = this.getLockPath(platform)
     const deadline = Date.now() + Math.max(50, timeoutMs)
 
     while (true) {
+      signal?.throwIfAborted()
       try {
         const fd = fs.openSync(lockPath, 'wx')
         try {
@@ -190,6 +193,7 @@ export class BrowserManager {
     const headless = headlessOverride ?? this.config.headless
     const launchOptions: Parameters<typeof chromium.launchPersistentContext>[1] = {
       headless,
+      timeout: 20_000,
       slowMo: this.config.slowMoMs,
       locale: 'zh-CN',
       timezoneId: 'Asia/Shanghai',
@@ -214,17 +218,23 @@ export class BrowserManager {
     return ctx
   }
 
-  async withPage<T>(platform: PlatformId, fn: (page: Page) => Promise<T>, headlessOverride?: boolean): Promise<T> {
+  private withLockedContext<T>(
+    platform: PlatformId,
+    work: (context: BrowserContext) => Promise<T>,
+    headlessOverride?: boolean,
+    signal?: AbortSignal,
+  ): Promise<T> {
     return this.enqueue(platform, async () => {
-      await this.acquireProfileLock(platform)
+      await this.acquireProfileLock(platform, this.lockTimeoutMs, signal)
       try {
         const ctx = await this.getContext(platform, headlessOverride)
-        const page = await ctx.newPage()
-        page.setDefaultTimeout(20_000)
+        const cancel = () => { void ctx.close().catch(() => undefined) }
+        signal?.addEventListener('abort', cancel, { once: true })
         try {
-          return await fn(page)
+          signal?.throwIfAborted()
+          return await work(ctx)
         } finally {
-          await page.close().catch(() => undefined)
+          signal?.removeEventListener('abort', cancel)
         }
       } finally {
         await this.closePlatform(platform)
@@ -232,16 +242,25 @@ export class BrowserManager {
     })
   }
 
-  async getCookies(platform: PlatformId, urls: string[]): Promise<Cookie[]> {
-    return this.enqueue(platform, async () => {
-      await this.acquireProfileLock(platform)
+  async withPage<T>(
+    platform: PlatformId,
+    fn: (page: Page) => Promise<T>,
+    headlessOverride?: boolean,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    return this.withLockedContext(platform, async (ctx) => {
+      const page = await ctx.newPage()
+      page.setDefaultTimeout(20_000)
       try {
-        const ctx = await this.getContext(platform)
-        return await ctx.cookies(urls)
+        return await fn(page)
       } finally {
-        await this.closePlatform(platform)
+        await page.close().catch(() => undefined)
       }
-    })
+    }, headlessOverride, signal)
+  }
+
+  async getCookies(platform: PlatformId, urls: string[], signal?: AbortSignal, headlessOverride?: boolean): Promise<Cookie[]> {
+    return this.withLockedContext(platform, (ctx) => ctx.cookies(urls), headlessOverride, signal)
   }
 
   /**
@@ -252,24 +271,17 @@ export class BrowserManager {
     platform: PlatformId,
     url: string = PLATFORM_HOME_URLS[platform],
     waitForClose?: Promise<void>,
+    onOpened?: () => void,
+    signal?: AbortSignal,
   ): Promise<void> {
     logger.info(`Opening visible Chrome window for ${platform} login`, { url })
-    await this.acquireProfileLock(platform)
-    try {
-      const ctx = await this.getContext(platform, false)
+    return this.withLockedContext(platform, async (ctx) => {
+      const closed = new Promise<void>((resolve) => ctx.once('close', () => resolve()))
       const page = ctx.pages()[0] ?? (await ctx.newPage())
-      await page.goto(url, { waitUntil: 'domcontentloaded' })
-
-      if (waitForClose) {
-        await waitForClose
-      } else {
-        await new Promise<void>((resolve) => {
-          ctx.once('close', () => resolve())
-        })
-      }
-    } finally {
-      await this.closePlatform(platform)
-    }
+      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 15_000 })
+      onOpened?.()
+      await (waitForClose ?? closed)
+    }, false, signal)
   }
 
   async detectChallenge(page: Page, platform: PlatformId): Promise<ChallengeDetectionResult> {

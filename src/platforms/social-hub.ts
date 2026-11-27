@@ -1,4 +1,5 @@
 import { normalizeDeliveryText, planDeliverySteps, type ReplyPace } from '../life/rhythm-engine.js'
+import { SpeechService } from '../life/speech.js'
 import { createLogger } from '../logger.js'
 import type { LivingStore } from '../storage/living-store.js'
 import type {
@@ -25,6 +26,7 @@ const logger = createLogger('social-hub')
 export class SocialHub {
   private readonly adapters = new Map<PlatformId, SocialPlatformAdapter>()
   private readonly sleepFn: (ms: number) => Promise<void>
+  private readonly speech: SpeechService
 
   constructor(
     private readonly config: AppConfig,
@@ -32,6 +34,7 @@ export class SocialHub {
     sleepFn?: (ms: number) => Promise<void>,
   ) {
     this.sleepFn = sleepFn ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
+    this.speech = new SpeechService(config.speech)
   }
 
   register(adapter: SocialPlatformAdapter): void {
@@ -119,8 +122,9 @@ export class SocialHub {
       }
     }
 
-    const { text, link, stickerId, stickerMedia: _stickerMedia, ...message } = payload
+    const { text, link, stickerId, voiceReply, voiceMedia: _voiceMedia, stickerMedia: _stickerMedia, ...message } = payload
     const bodyText = normalizeDeliveryText(text)
+    const voiceTurn = Boolean(voiceReply && bodyText && bodyText.length <= 1_200 && !link && !message.imageUrl && !stickerId)
     const combinedText = [bodyText, link].filter(Boolean).join('\n')
     const stickerSource = stickerId && adapter.meta.supportsStickers && Object.hasOwn(this.config.stickers ?? {}, stickerId)
       ? this.config.stickers?.[stickerId]
@@ -147,7 +151,8 @@ export class SocialHub {
       return { ok: true, platform, umo, status: 'observed' }
     }
 
-    const effectiveRhythm = opts?.rhythmOverride ?? this.config.rhythm
+    const configuredRhythm = opts?.rhythmOverride ?? this.config.rhythm
+    const effectiveRhythm = voiceTurn ? { ...configuredRhythm, allowMultiMessage: false } : configuredRhythm
     const textToPlan = bodyText ? text : combinedText
     const steps = opts?.skipRhythm
       ? [{ kind: 'text' as const, content: bodyText || combinedText }]
@@ -163,11 +168,16 @@ export class SocialHub {
     const send = async (part: OutboundPayload, source?: string): Promise<SendMessageResult> => {
       const index = cursor++
       if (job && index < job.cursor) return { ok: true, platform, umo, status: 'sent' }
+      const voiceMedia = voiceTurn && adapter.meta.supportsVoice ? await this.speech.synthesize(part.text) : undefined
+      if (!active()) return unsent
       if (job && !this.store.replies.beginPart(job.id, index, job.now())) return unsent
       const startedAt = job?.now() ?? 0
-      const result = await sendWithinDeadline(() => adapter.sendMessage(umo, {
+      const sendPart = (audio?: string) => sendWithinDeadline(() => adapter.sendMessage(umo, {
         ...part, ...(job ? { requireAcknowledgement: true } : {}),
+        ...(audio ? { voiceMedia: audio, requireAcknowledgement: true } : {}),
       }), unsent)
+      let result = await sendPart(voiceMedia)
+      if (voiceMedia && !result.ok && result.certainty === 'not_sent' && active()) result = await sendPart()
       if (job) {
         platformSendMs += Math.max(0, job.now() - startedAt)
         if (!result.ok || result.certainty === 'unknown') {

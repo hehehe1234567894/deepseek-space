@@ -10,7 +10,8 @@ $spaceNode = if (Test-Path -LiteralPath $bundledNode -PathType Leaf) {
 }
 
 $spaceCli = Join-Path $appRoot 'dist\cli.js'
-$setupRequested = $cliArgs.Count -and $cliArgs[0] -eq 'setup'
+$installOnly = $cliArgs.Count -and $cliArgs[0] -eq 'install-only'
+$setupRequested = ($cliArgs.Count -and $cliArgs[0] -eq 'setup') -or ($installOnly -and $cliArgs -contains '--setup')
 if ($setupRequested -and -not (Test-Path -LiteralPath $spaceCli -PathType Leaf)) {
     Push-Location -LiteralPath $appRoot
     try {
@@ -47,11 +48,37 @@ $env:DSH_SPACE_DEPLOYMENT = 'windows'
 $env:DSH_SPACE_WORKSPACE = Join-Path $stateDir 'workspace'
 $env:DSH_SPACE_CONFIG = Join-Path $stateDir 'config.yaml'
 
+if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'windows-online.tag') -PathType Leaf) {
+    $marker = Join-Path $appRoot 'node_modules\.deepseek-space-ready'
+    if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) {
+        $dependencyLock = [IO.File]::Open((Join-Path $appRoot 'install-dependencies.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+        try {
+            if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) {
+                $npmCli = Join-Path $appRoot 'runtime\node_modules\npm\bin\npm-cli.js'
+                $cache = Join-Path $stateDir 'npm-cache'
+                Push-Location -LiteralPath $appRoot
+                try {
+                    Write-Host 'Installing Windows runtime dependencies. Keep this window open.'
+                    & $spaceNode $npmCli ci --omit=dev --no-audit --no-fund --cache $cache
+                    if ($LASTEXITCODE) { throw 'Installing runtime dependencies failed. Check the connection and run the installer again.' }
+                    & $spaceNode -e "new (require('better-sqlite3'))(':memory:').close()"
+                    if ($LASTEXITCODE) { throw 'The Windows SQLite runtime could not start.' }
+                    [IO.File]::WriteAllText($marker, 'ready')
+                } finally {
+                    Pop-Location
+                }
+            }
+        } finally {
+            $dependencyLock.Dispose()
+        }
+    }
+}
+
 & $spaceNode (Join-Path $PSScriptRoot 'bootstrap.mjs') $stateDir $env:DSH_SPACE_WORKSPACE
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
 $selection = Join-Path $stateDir '.harness-runtime.json'
-if ($setupRequested -or (-not $cliArgs.Count -and -not (Test-Path -LiteralPath $selection))) {
+if ($setupRequested -or (($installOnly -or -not $cliArgs.Count) -and -not (Test-Path -LiteralPath $selection))) {
     if (-not (Test-Path -LiteralPath $spaceCli -PathType Leaf)) { throw 'Run deepseek-space.cmd setup first.' }
     Write-Host '1. Use an existing compatible DeepSeek Harness runtime'
     Write-Host '2. Use the separate Harness runtime included with DeepSeek Space (default)'
@@ -77,7 +104,13 @@ if ($setupRequested -or (-not $cliArgs.Count -and -not (Test-Path -LiteralPath $
         default { throw 'Choose 1 or 2.' }
     }
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
-    $cliArgs = @('accounts', 'web') + @($cliArgs | Select-Object -Skip 1)
+    if (-not $installOnly) { $cliArgs = @('accounts', 'web') + @($cliArgs | Select-Object -Skip 1) }
+}
+
+if ($installOnly -or $setupRequested -or -not $cliArgs.Count) {
+    & $spaceNode $spaceCli accounts setup-qq --if-unconfigured
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    if ($installOnly) { exit 0 }
 }
 
 if ($cliArgs.Count -and $cliArgs[0] -eq 'background') {

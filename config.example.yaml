@@ -88,7 +88,7 @@ rhythm:
   decisionTimeoutMs: 400 # 节奏判断与生成并行，到期使用本地判断
   inboundDebounceMs: 650 # 连发消息聚合防抖窗口（毫秒），避免连续短消息触发多轮重复回复
 
-stickers: {} # 可选，QQ OneBot 表情包。例：smile: "./assets/smile.gif"（相对配置文件）
+stickers: {} # 可选，QQ OneBot 表情包。也可写成 {smile: {source: "./assets/smile.gif", label: "开心点头"}}
 
 proactive:
   enabled: true
@@ -123,12 +123,19 @@ features:
   memoryConsolidation: true # 安静时段每日自动整理记忆、衰减陈旧条目
 
 vision:
-  enabled: false # 收到图片/表情包时是否调用兼容 OpenAI Vision 的模型自动看图描述
+  enabled: false # 陌生图片可选读图。QQ 表情包和库中有标注的素材使用文字描述
   baseUrl: "${VISION_BASE_URL}"
   apiKey: "${VISION_API_KEY}"
   model: "${VISION_MODEL}"
   timeoutMs: 12000
   maxImagesPerTurn: 3
+
+speech:
+  provider: deepseek # deepseek | openai | custom
+  enabled: false
+  replyWithVoice: false # 收到 QQ OneBot 语音时优先用语音回复
+  voice: stella # DeepSeek 支持 stella 和 tide
+  # API Key 留空时，官方供应商使用服务器已有的 DEEPSEEK_API_KEY 或 OPENAI_API_KEY
 
 worldContext:
   enabled: true # 使用免 Key 的 Open-Meteo 实时天气 + 农历/周末/节假日锚点

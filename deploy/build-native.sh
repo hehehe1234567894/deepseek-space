@@ -24,6 +24,7 @@ cd -- "$app_root"
 npm run build -- --outDir "$staging/app/dist"
 cp -- package.json package-lock.json config.example.yaml persona.example.yaml cordis.patch.yml "$staging/app/"
 cp -- deploy/bootstrap.mjs "$staging/app/deploy/"
+cp -- deploy/run-napcat-local.sh "$staging/app/deploy/"
 install -m 755 -- deploy/run "$staging/app/deploy/run"
 cp -- src/accounts/text-only-executor.mjs "$staging/app/src/accounts/"
 node_binary=$(readlink -f -- "$(command -v node)")

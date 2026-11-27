@@ -3,13 +3,15 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { WebSocketServer } from 'ws'
 import { Context } from '@deepseek-ai/cordis'
 import { SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
 import * as persistencePlugin from '@deepseek-ai/dsh-session-persistence-jsonl'
 import { AccountSetup } from '../src/accounts/account-setup.js'
 import { loadAccountOverlay } from '../src/accounts/account-overlay.js'
 import { startAccountServer } from '../src/accounts/account-server.js'
-import { completeQqPairing, issueQqPairing, issueQqPanelGrant, loadAccountPanelToken, readDialogueSending, saveAccountSettings, setDialogueSending } from '../src/accounts/account-settings.js'
+import { completeQqPairing, issueQqPairing, issueQqPanelGrant, loadAccountPanelToken, readDialogueSending, saveAccountSettings, setDialogueSending, setOneBotBridge } from '../src/accounts/account-settings.js'
+import { deployLocalNapCat, startBundledNapCat } from '../src/accounts/napcat-deployment.js'
 import { loadAppConfig } from '../src/config.js'
 import { HarnessDialogues, dialogueMessages } from '../src/accounts/harness-dialogues.js'
 import { WeixinBinding } from '../src/accounts/weixin-binding.js'
@@ -44,6 +46,213 @@ platforms:
 `)
     return config
   }
+
+  it('keeps the Douyin browser open through the SMS step and saves only after the user confirms', async () => {
+    let cookie = false
+    let sms = false
+    let url = 'https://www.douyin.com/'
+    let closed = false
+    const page = {
+      goto: vi.fn(),
+      title: vi.fn(async () => '抖音'),
+      url: () => url,
+      context: () => ({ cookies: async () => cookie ? [{ name: 'sessionid', value: 'temporary', expires: -1 }] : [] }),
+      getByText: (text: string | RegExp) => ({
+        first: () => ({ click: async () => undefined, isVisible: async () => text instanceof RegExp && sms }),
+      }),
+      locator: () => ({
+        first: () => ({
+          isVisible: async () => !sms, boundingBox: async () => ({ width: 128, height: 128 }),
+          evaluate: async () => true, screenshot: async () => Buffer.from('qr'),
+        }),
+      }),
+    }
+    const setup = new AccountSetup(fixture(), {
+      withPage: async (_platform: unknown, work: (page: unknown) => Promise<unknown>) => {
+        const result = await work(page)
+        closed = true
+        return result
+      },
+      closeAll: async () => undefined,
+    } as never)
+    try {
+      expect(setup.startRemoteLogin('douyin')).toBe(true)
+      await vi.waitFor(() => expect(setup.status().douyin.login).toBe('scan'))
+      expect(setup.confirmDouyinLogin()).toBe(false)
+      cookie = true
+      sms = true
+      url = 'https://sso.douyin.com/verify'
+      await vi.waitFor(() => expect(setup.status().douyin.login).toBe('verifying'), { timeout: 3000 })
+      expect(setup.loginQr('douyin')).toBeUndefined()
+      expect(closed).toBe(false)
+      expect(setup.confirmDouyinLogin()).toBe(true)
+      await new Promise((resolve) => setTimeout(resolve, 1700))
+      expect(closed).toBe(false)
+      sms = false
+      url = 'https://www.douyin.com/'
+      await vi.waitFor(() => expect(setup.status().douyin.login).toBe('saved'), { timeout: 3000 })
+      expect(closed).toBe(true)
+    } finally {
+      await setup.close()
+    }
+  }, 10000)
+
+  it('connects a chosen external OneBot without forwarding another bridge credential', () => {
+    const config = fixture()
+    saveAccountSettings(config, 'qq', { onebotHttpUrl: 'http://127.0.0.1:3000', onebotAccessToken: 'old-token' })
+    expect(() => setOneBotBridge(config, 'ws://bridge.example.test/ws', 'new-token')).toThrow('wss://')
+    expect(() => setOneBotBridge(config, 'wss://bridge.example.test/ws?token=private')).toThrow('不含账号')
+    setOneBotBridge(config, 'ws://bridge.example.test/ws')
+    expect(loadAppConfig(config).platforms.qq).toMatchObject({
+      mode: 'onebot_v11', onebotWsUrl: 'ws://bridge.example.test/ws', onebotAccessToken: '',
+      onebotHttpUrl: '', onebotReverseWsPort: 0,
+    })
+    expect(JSON.stringify(new AccountSetup(config).status())).not.toContain('bridge.example.test')
+    setOneBotBridge(config, 'wss://bridge.example.test/ws', 'new-token')
+    expect(loadAppConfig(config).platforms.qq.onebotAccessToken).toBe('new-token')
+  })
+
+  it('ends a stalled browser check and allows the next attempt', async () => {
+    const cookie = { name: 'sessionid', value: 'synthetic', expires: -1 }
+    const getCookies = vi.fn()
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockResolvedValueOnce([cookie])
+    const setup = new AccountSetup(fixture(), { getCookies, closeAll: vi.fn() } as never)
+    vi.useFakeTimers()
+    try {
+      const pending = setup.verify('douyin')
+      expect(setup.status().douyin.login).toBe('checking')
+      await vi.advanceTimersByTimeAsync(20_000)
+      expect(await pending).toBe('timeout')
+      expect(getCookies.mock.calls[0]?.[2]?.aborted).toBe(true)
+      expect(await setup.verify('douyin')).toBe('saved')
+    } finally {
+      vi.useRealTimers()
+      await setup.close()
+    }
+  })
+
+  it('loads login status on first view without starting a browser for an empty profile', async () => {
+    const getCookies = vi.fn(async () => [{ name: 'sessionid', value: 'synthetic', expires: -1 }])
+    const setup = new AccountSetup(fixture(), {
+      hasProfileData: (platform: string) => platform === 'douyin', getCookies, closeAll: vi.fn(),
+    } as never)
+    try {
+      await vi.waitFor(async () => {
+        const state = await setup.liveStatus()
+        expect(state.douyin.login).toBe('saved')
+        expect(state.bilibili.login).toBe('missing')
+      })
+      expect(getCookies).toHaveBeenCalledTimes(1)
+      expect(getCookies.mock.calls[0]?.[3]).toBe(true)
+    } finally { await setup.close() }
+  })
+
+  it('reads actual OneBot status and accepts bounded panel settings without exposing credentials', async () => {
+    const config = fixture()
+    const ws = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+    await new Promise<void>((resolve) => ws.once('listening', () => resolve()))
+    const address = ws.address()
+    if (!address || typeof address === 'string') throw new Error('test WS address missing')
+    const endpoint = 'ws://127.0.0.1:' + address.port
+    setOneBotBridge(config, endpoint, 'synthetic-onebot-token')
+    ws.on('connection', (socket) => socket.on('message', (frame) => {
+      const message = JSON.parse(frame.toString())
+      expect(message.action).toBe('get_login_info')
+      socket.send(JSON.stringify({ retcode: 0, echo: message.echo, data: { user_id: 987654321 } }))
+    }))
+    const panelToken = 'synthetic-panel-access-token'
+    const panel = await startAccountServer(new AccountSetup(config), { port: 0, token: panelToken })
+    close = async () => {
+      await panel.close()
+      for (const client of ws.clients) client.terminate()
+      await new Promise<void>((resolve) => ws.close(() => resolve()))
+    }
+    const authorization = 'Basic ' + Buffer.from('accounts:' + panelToken).toString('base64')
+    const get = (route: string) => fetch(panel.url + route, { headers: { authorization } })
+    const post = (route: string, body: object, origin = panel.url) => fetch(panel.url + route, {
+      method: 'POST', headers: { authorization, origin, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+    const status = await (await get('/api/accounts')).text()
+    expect(status).not.toContain('synthetic-onebot-token')
+    expect(status).not.toContain('987654321')
+    expect(JSON.parse(status).qq).toMatchObject({ connection: 'online', oneBotAddress: endpoint + '/' })
+    expect((await post('/api/accounts/bilibili/contact', { ownerUid: '282828' }, 'https://outside.invalid')).status).toBe(403)
+    expect((await post('/api/accounts/bilibili/contact', { ownerUid: '282828' })).status).toBe(200)
+    expect((await post('/api/accounts/douyin/contact', { ownerUid: 'douyin-test', ownerName: '测试' })).status).toBe(200)
+    expect(loadAppConfig(config).owner.channels).toMatchObject({ bilibiliUid: '282828', douyinUid: 'douyin-test' })
+    expect((await post('/api/accounts/qq/contact', { onebotWsUrl: 'wss://outside.invalid' })).status).toBe(400)
+    expect((await post('/api/accounts/qq/contact', { onebotAccessToken: 'replacement' })).status).toBe(400)
+    expect((await (await post('/api/accounts/qq/contact', { onebotWsUrl: endpoint })).json()).tokenCleared).toBe(false)
+    const changed = await post('/api/accounts/qq/contact', { onebotWsUrl: endpoint + '/new' })
+    expect((await changed.json()).tokenCleared).toBe(true)
+    expect(loadAppConfig(config).platforms.qq.onebotAccessToken).toBe('')
+
+    const memory = await post('/api/memories', { content: '周末写游戏剧本', category: '事实', importance: 7, tags: '月港' })
+    expect(memory.status).toBe(201)
+    const { id, updatedAt } = (await memory.json()).memory
+    const query = '/api/memories?q=' + encodeURIComponent('月港')
+    expect((await (await get(query)).json()).memories).toHaveLength(1)
+    const stale = await post('/api/memories/' + id + '/edit', {
+      content: '过时编辑', category: '事实', importance: 6, tags: '旧标签', updatedAt: 'stale',
+    })
+    expect(stale.status).toBe(400)
+    const edited = await post('/api/memories/' + id + '/edit', {
+      content: '下周写剧本', category: '计划', importance: 8, tags: '安排', updatedAt,
+    })
+    expect(edited.status).toBe(200)
+    const updated = (await edited.json()).memory
+    expect(updated).toMatchObject({ content: '下周写剧本', category: '计划', importance: 8, tags: ['安排'] })
+    expect((await (await get(query)).json()).memories).toHaveLength(0)
+    expect((await (await get('/api/memories?q=' + encodeURIComponent('安排'))).json()).memories).toHaveLength(1)
+    expect((await post('/api/memories/' + updated.id + '/delete', {})).status).toBe(200)
+    expect((await (await get('/api/memories')).json()).memories).toHaveLength(0)
+    expect((await post('/api/companion/laya', { enabled: false, timeoutMs: 1200 })).status).toBe(200)
+    expect(loadAppConfig(config).system1).toMatchObject({ provider: 'heuristic', timeoutMs: 1200 })
+    expect((await post('/api/companion/speech', {
+      enabled: true, replyWithVoice: true, provider: 'deepseek', apiKey: 'synthetic-speech-token',
+    })).status).toBe(200)
+    const preference = await (await get('/api/companion')).text()
+    expect(preference).not.toContain('synthetic-speech-token')
+    expect(JSON.parse(preference).speech).toMatchObject({ provider: 'deepseek', keyConfigured: true })
+    expect((await post('/api/companion/model-key', { apiKey: 'synthetic-model-token' })).status).toBe(200)
+    const model = await (await get('/api/companion')).text()
+    expect(model).not.toContain('synthetic-model-token')
+    expect(JSON.parse(model).model.keyConfigured).toBe(true)
+    expect(loadAppConfig(config).dsh.deepSeekApiKey).toBe('synthetic-model-token')
+  })
+
+  it('uses a local trusted NapCat image and publishes its interfaces only on loopback', () => {
+    const config = fixture()
+    const docker = vi.fn((_docker: string, args: string[]) => args[0] === 'run' ? 'container' : '')
+    const deployment = deployLocalNapCat(config, 'local/napcat:trusted', docker)
+    const args = docker.mock.calls.at(-1)?.[1] ?? []
+    expect(args).toContain('--pull=never')
+    expect(args).toContain('127.0.0.1:6099:6099')
+    expect(args).toContain('127.0.0.1:3001:3001')
+    expect(deployment.wsUrl).toBe('ws://127.0.0.1:3001')
+    expect(fs.statSync(deployment.tokenFile).mode & 0o777).toBe(0o600)
+    expect(JSON.parse(fs.readFileSync(deployment.tokenFile, 'utf8')).token).toMatch(/^[a-zA-Z\d_-]{32}$/)
+    expect(deployment.accessToken).toMatch(/^[a-zA-Z\d_-]{32}$/)
+  })
+
+  it.skipIf(process.platform === 'win32')('starts bundled NapCat on launch while leaving external and official modes alone', async () => {
+    const config = fixture()
+    const trace = path.join(dir, 'docker-start')
+    fs.writeFileSync(path.join(dir, 'docker'), '#!/bin/sh\nprintf "%s\\n" "$@" >> "$NAPCAT_TEST_TRACE"\n', { mode: 0o700 })
+    vi.stubEnv('NAPCAT_TEST_TRACE', trace)
+    vi.stubEnv('PATH', dir + path.delimiter + process.env.PATH)
+    setOneBotBridge(config, 'ws://127.0.0.1:3001', 'local-test-token', 'docker')
+    await startBundledNapCat(config, 'unused-local-launcher')
+    const start = fs.readFileSync(trace, 'utf8')
+    expect(start).toMatch(/^start\ndeepseek-space-napcat-[a-f0-9]{12}\n$/)
+    saveAccountSettings(config, 'qq', { mode: 'official_v2' })
+    await startBundledNapCat(config, 'unused-local-launcher')
+    setOneBotBridge(config, 'wss://bridge.example.test')
+    await startBundledNapCat(config, 'unused-local-launcher')
+    expect(fs.readFileSync(trace, 'utf8')).toBe(start)
+  })
 
   it('shares account settings with the daemon config, preserves omitted fields and keeps profiles separate', () => {
     const config = fixture()
@@ -107,6 +316,7 @@ platforms:
     expect(html).toContain('method="post"')
     expect(html).toContain('个人微信 · ClawBot')
     expect(html).toContain('npm run accounts -- dialogues on')
+    expect(html).toContain('id="harness-dialogues"')
     expect(html).toContain('npm run accounts -- pair-qq')
     expect(html).toContain('<fieldset disabled aria-label="仅终端可以修改">')
     const unexpectedHostStatus = await new Promise<number | undefined>((resolve, reject) => {
@@ -305,7 +515,11 @@ platforms:
         body: JSON.stringify({ text: '远程续聊请求' }),
       })
       const list = await fetch(panel.url + '/api/dialogues', { headers: { authorization } })
-      expect(await list.json()).toMatchObject({ sessions: [{ id: 'panel-fixture' }], sendEnabled: false })
+      expect(await list.json()).toMatchObject({ sessions: [{ id: 'panel-fixture', title: '面板原会话文字' }], sendEnabled: false })
+      const found = await fetch(panel.url + '/api/dialogues/panel-fixture?q=' + encodeURIComponent('原会话'), { headers: { authorization } })
+      expect(await found.json()).toMatchObject({ matchingCount: 1, messages: [{ time, text: '面板原会话文字' }] })
+      const missing = await fetch(panel.url + '/api/dialogues/panel-fixture?q=not-visible', { headers: { authorization } })
+      expect(await missing.json()).toMatchObject({ matchingCount: 0, messages: [] })
       expect((await post('panel-fixture')).status).toBe(403)
       setDialogueSending(config, true)
       expect((await post('other-workspace')).status).toBe(404)

@@ -9,7 +9,7 @@ $spaceNode = (Get-Command node.exe -ErrorAction Stop).Source
 $spaceNpm = (Get-Command npm.cmd -ErrorAction Stop).Source
 $platformCompiler = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path -LiteralPath $platformCompiler -PathType Leaf)) { throw 'The Windows .NET Framework C# compiler is required.' }
-$platform = & $spaceNode -p 'process.platform + ":" + process.arch + ":" + process.versions.node.split(".")[0]'
+$platform = & $spaceNode -p "process.platform + ':' + process.arch + ':' + process.versions.node.split('.')[0]"
 if ($platform -ne 'win32:x64:24') { throw 'Use Windows x64 with the x64 Node.js 24 distribution to build this package.' }
 if (-not $NodeLicense) { $NodeLicense = Join-Path (Split-Path -Parent $spaceNode) 'LICENSE' }
 if (-not (Test-Path -LiteralPath $NodeLicense -PathType Leaf)) { throw 'Set -NodeLicense to the license of the installed Node.js distribution.' }

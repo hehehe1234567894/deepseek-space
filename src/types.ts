@@ -9,6 +9,7 @@ export type RhythmMode = 'instant' | 'natural' | 'slow'
 export type MessageDirection = 'inbound' | 'outbound'
 
 export interface DshSettingsConfig {
+  deepSeekApiKey?: string
   provider: string
   model: string
   dshHome: string
@@ -128,6 +129,24 @@ export interface VisionConfig {
   maxImagesPerTurn: number
 }
 
+export interface SpeechConfig {
+  provider: 'deepseek' | 'openai' | 'custom'
+  enabled: boolean
+  replyWithVoice: boolean
+  baseUrl: string
+  apiKey: string
+  transcriptionModel: string
+  synthesisModel: string
+  voice: string
+}
+
+export interface PersonaOverrides {
+  name: string
+  role: string
+  style: string[]
+  coreTraits: string[]
+}
+
 export interface WorldContextConfig {
   enabled: boolean
   city: string
@@ -158,6 +177,7 @@ export interface AppConfig {
   dsh: DshSettingsConfig
   persona: {
     file: string
+    overrides?: PersonaOverrides
   }
   storage: {
     sqlitePath: string
@@ -176,11 +196,13 @@ export interface AppConfig {
   }
   rhythm: RhythmConfig
   stickers?: Record<string, string>
+  stickerLabels?: Record<string, string>
   proactive: ProactiveConfig
   system1: System1Config
   outbox: OutboxConfig
   features: FeaturesConfig
   vision: VisionConfig
+  speech?: SpeechConfig
   worldContext: WorldContextConfig
   dashboard: DashboardConfig
 }
@@ -384,6 +406,8 @@ export interface OutboundPayload {
   imageUrl?: string
   stickerId?: string
   stickerMedia?: string
+  voiceReply?: boolean
+  voiceMedia?: string
   requireAcknowledgement?: boolean
   reason?: string
 }
@@ -400,6 +424,9 @@ export interface InboundSocialEvent {
   authoredText?: string
   text: string
   imageUrls?: string[]
+  stickerImageUrls?: string[]
+  voiceFileIds?: string[]
+  voiceMessage?: boolean
   rawId?: string
   receivedAt: string
 }

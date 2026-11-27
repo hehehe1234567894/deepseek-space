@@ -1,8 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import yaml from 'yaml'
-import { readAccountSettings, readReplyPreferences } from './accounts/account-settings.js'
-import type { AppConfig, PersonaConfig, PlatformId } from './types.js'
+import { readAccountSettings, readCompanionPreferences, readReplyPreferences } from './accounts/account-settings.js'
+import type { AppConfig, PersonaConfig, PersonaOverrides, PlatformId } from './types.js'
 
 const ENV_PATTERN = /\$\{([A-Z0-9_]+)\}/g
 
@@ -136,6 +136,8 @@ export function loadAppConfig(explicitPath?: string, cwd: string = process.cwd()
 
   const parsed = yaml.parse(fs.readFileSync(resolvedPath, 'utf8')) ?? {}
   const data = interpolateEnv(parsed) as Record<string, Record<string, unknown> | undefined>
+  const panel = readCompanionPreferences(resolvedPath)
+  const deepSeekApiKey = panel.modelKey || process.env.DEEPSEEK_API_KEY || ''
 
   const dsh = data.dsh ?? {}
   const persona = data.persona ?? {}
@@ -160,10 +162,14 @@ export function loadAppConfig(explicitPath?: string, cwd: string = process.cwd()
   const rhythm: Record<string, unknown> = { ...data.rhythm, ...readReplyPreferences(resolvedPath) }
   const proactive = data.proactive ?? {}
   const system1 = data.system1 ?? {}
+  const system1Provider = system1.provider === 'jev' || system1.provider === 'heuristic' ? system1.provider : 'laya'
+  const system1BaseUrl = asString(system1.baseUrl, 'http://127.0.0.1:8000')
   const outbox = data.outbox ?? {}
   const dailyLimits = (outbox.dailyLimits as Record<string, unknown> | undefined) ?? {}
   const features = data.features ?? {}
   const vision = data.vision ?? {}
+  const speech = { ...data.speech, ...panel.speech }
+  const speechProvider = speech.provider === 'custom' || speech.provider === 'openai' ? speech.provider : 'deepseek'
   const worldContext = data.worldContext ?? {}
   const dashboard = data.dashboard ?? {}
 
@@ -174,7 +180,10 @@ export function loadAppConfig(explicitPath?: string, cwd: string = process.cwd()
   const minGap = Math.min(4, Math.max(0, asNum(rhythm.interMessageMinSeconds, 0.7)))
   const maxGap = Math.min(4, Math.max(minGap, asNum(rhythm.interMessageMaxSeconds, 2.5)))
   const stickers: Record<string, string> = Object.create(null)
-  for (const [id, source] of Object.entries(data.stickers ?? {})) {
+  const stickerLabels: Record<string, string> = Object.create(null)
+  for (const [id, entry] of Object.entries(data.stickers ?? {})) {
+    const definition = entry && typeof entry === 'object' ? entry as Record<string, unknown> : undefined
+    const source = definition?.source ?? entry
     if (!/^[a-z0-9_-]{1,32}$/.test(id) || typeof source !== 'string' || !source.trim()) continue
     const asset = source.trim()
     if (/^https:\/\//i.test(asset)) {
@@ -187,11 +196,18 @@ export function loadAppConfig(explicitPath?: string, cwd: string = process.cwd()
     } else if (!asset.includes('://')) {
       stickers[id] = resolveRelativePath(baseDir, asset)
     }
+    if (Object.hasOwn(stickers, id) && typeof definition?.label === 'string') {
+      const label = definition.label.replace(/[\p{Cc}\s]+/gu, ' ').trim().slice(0, 80)
+      if (label) stickerLabels[id] = label
+    }
+    const panelLabel = panel.stickerLabels?.[id]
+    if (Object.hasOwn(stickers, id) && typeof panelLabel === 'string' && panelLabel) stickerLabels[id] = panelLabel
   }
 
   return {
     baseDir,
     dsh: {
+      deepSeekApiKey,
       provider: asString(dsh.provider, 'deepseek-official'),
       model: asString(dsh.model, 'deepseek-flash'),
       dshHome: resolveRelativePath(baseDir, asString(dsh.dshHome, './.dsh-home')),
@@ -206,6 +222,7 @@ export function loadAppConfig(explicitPath?: string, cwd: string = process.cwd()
       boundSessionIds: asStringArray(dsh.boundSessionIds, []),
     },
     persona: {
+      ...(panel.persona ? { overrides: panel.persona } : {}),
       file: resolvePersonaFile(asString(persona.file, './persona.example.yaml'), baseDir),
     },
     storage: {
@@ -249,7 +266,7 @@ export function loadAppConfig(explicitPath?: string, cwd: string = process.cwd()
         officialWebhookHost: asString(qq.officialWebhookHost, '127.0.0.1'),
         officialWebhookPort: qqAccount.officialWebhookPort !== undefined ? Number(qqAccount.officialWebhookPort) : Math.max(0, asNum(qq.officialWebhookPort, 0)),
         officialWebhookPath: asString(qq.officialWebhookPath, '/qq/webhook'),
-        enableQzoneBrowser: asBool(qq.enableQzoneBrowser, true),
+        enableQzoneBrowser: panel.qzone ?? asBool(qq.enableQzoneBrowser, true),
       },
       bilibili: {
         enabled: asBool(bilibili.enabled, true),
@@ -299,6 +316,7 @@ export function loadAppConfig(explicitPath?: string, cwd: string = process.cwd()
       decisionTimeoutMs: Math.min(800, Math.max(50, asNum(rhythm.decisionTimeoutMs, 400))),
     },
     stickers,
+    stickerLabels,
     proactive: {
       enabled: asBool(proactive.enabled, true),
       timezoneOffset: asNum(proactive.timezoneOffset, 8),
@@ -308,14 +326,12 @@ export function loadAppConfig(explicitPath?: string, cwd: string = process.cwd()
       heartbeatTickMinutes: Math.max(1, asNum(proactive.heartbeatTickMinutes, 10)),
     },
     system1: {
-      provider:
-        system1.provider === 'jev' || system1.provider === 'heuristic' || system1.provider === 'laya'
-          ? system1.provider
-          : 'laya',
-      baseUrl: asString(system1.baseUrl, 'http://127.0.0.1:8000'),
-      endpointPath: asString(system1.endpointPath, '/v1/systemone'),
-      apiKey: asRawString(system1.apiKey),
-      timeoutMs: Math.max(200, asNum(system1.timeoutMs, 3000)),
+      provider: panel.laya?.enabled ? 'laya'
+        : panel.laya?.enabled === false && system1Provider === 'laya' ? 'heuristic' : system1Provider,
+      baseUrl: panel.laya?.baseUrl ?? system1BaseUrl,
+      endpointPath: panel.laya?.endpointPath ?? asString(system1.endpointPath, '/v1/systemone'),
+      apiKey: panel.laya?.baseUrl && panel.laya.baseUrl !== system1BaseUrl.replace(/\/+$/, '') ? '' : asRawString(system1.apiKey),
+      timeoutMs: panel.laya?.timeoutMs ?? Math.max(200, asNum(system1.timeoutMs, 3000)),
       fallbackToHeuristic: asBool(system1.fallbackToHeuristic, true),
     },
     outbox: {
@@ -343,6 +359,18 @@ export function loadAppConfig(explicitPath?: string, cwd: string = process.cwd()
       timeoutMs: Math.max(1000, asNum(vision.timeoutMs, 12_000)),
       maxImagesPerTurn: Math.max(1, asNum(vision.maxImagesPerTurn, 3)),
     },
+    speech: {
+      provider: speechProvider,
+      enabled: asBool(speech.enabled, false),
+      replyWithVoice: asBool(speech.replyWithVoice, false),
+      baseUrl: speechProvider === 'deepseek' ? 'https://api.deepseek.com/v1'
+        : speechProvider === 'openai' ? 'https://api.openai.com/v1' : asRawString(speech.baseUrl),
+      apiKey: asRawString(speech.apiKey) || (speechProvider === 'deepseek' ? deepSeekApiKey
+        : speechProvider === 'openai' ? process.env.OPENAI_API_KEY ?? '' : ''),
+      transcriptionModel: asString(speech.transcriptionModel, 'gpt-transcribe'),
+      synthesisModel: asString(speech.synthesisModel, 'gpt-4o-mini-tts'),
+      voice: speechProvider === 'deepseek' ? speech.voice === 'tide' ? 'tide' : 'stella' : asString(speech.voice, 'alloy'),
+    },
     worldContext: {
       enabled: asBool(worldContext.enabled, false),
       city: asRawString(worldContext.city),
@@ -364,7 +392,7 @@ export function loadAppConfig(explicitPath?: string, cwd: string = process.cwd()
   }
 }
 
-export function loadPersonaConfig(personaPath: string): PersonaConfig {
+export function loadPersonaConfig(personaPath: string, overrides?: PersonaOverrides): PersonaConfig {
   const raw = yaml.parse(fs.readFileSync(personaPath, 'utf8')) as Record<string, unknown>
   const identity = (raw.identity as Record<string, unknown> | undefined) ?? {}
   const etiquetteRaw =
@@ -381,15 +409,15 @@ export function loadPersonaConfig(personaPath: string): PersonaConfig {
 
   return {
     identity: {
-      name: asString(identity.name, '林夏'),
+      name: overrides?.name ?? asString(identity.name, '林夏'),
       age: asString(identity.age, '24'),
       gender: asString(identity.gender, '女'),
-      role: asString(identity.role, '住在同一座城市的朋友兼搭子'),
+      role: overrides?.role ?? asString(identity.role, '住在同一座城市的朋友兼搭子'),
       city: asString(identity.city, '杭州'),
       occupation: asString(identity.occupation, '自由插画师'),
-      style: asStringArray(identity.style, ['说话自然口语化', '有真实的情绪起伏']),
+      style: overrides?.style ?? asStringArray(identity.style, ['说话自然口语化', '有真实的情绪起伏']),
     },
-    coreTraits: asStringArray(raw.coreTraits, ['好奇心强', '夜猫子']),
+    coreTraits: overrides?.coreTraits ?? asStringArray(raw.coreTraits, ['好奇心强', '夜猫子']),
     dailySchedule: Array.isArray(raw.dailySchedule)
       ? raw.dailySchedule.map((slot: Record<string, unknown>) => ({
           startHour: asNum(slot.startHour, 0),
