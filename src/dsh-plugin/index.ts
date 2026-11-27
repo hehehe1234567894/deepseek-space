@@ -13,6 +13,7 @@ import { BilibiliAdapter } from '../platforms/bilibili-adapter.js'
 import { DouyinAdapter } from '../platforms/douyin-adapter.js'
 import { QQAdapter } from '../platforms/qq-adapter.js'
 import { SocialHub } from '../platforms/social-hub.js'
+import { WeComAdapter } from '../platforms/wecom-adapter.js'
 import { LivingStore } from '../storage/living-store.js'
 import type { AppConfig, LifeEventStatus, PlatformId } from '../types.js'
 
@@ -72,7 +73,6 @@ export function apply(ctx: Context, config: Config): void {
     appConfig.browser,
   )
   const hub = new SocialHub(appConfig, store)
-
   const sendingReplies = new Set<number>()
 
   if (appConfig.platforms.qq.enabled) {
@@ -80,10 +80,13 @@ export function apply(ctx: Context, config: Config): void {
     hub.register(new QQAdapter(appConfig, { browserManager, listenInbound: false }))
   }
   if (appConfig.platforms.bilibili.enabled) {
-    hub.register(new BilibiliAdapter(appConfig, { browserManager }))
+    hub.register(new BilibiliAdapter(appConfig, { browserManager, listenInbound: false }))
   }
   if (appConfig.platforms.douyin.enabled) {
-    hub.register(new DouyinAdapter(appConfig, browserManager))
+    hub.register(new DouyinAdapter(appConfig, browserManager, { listenInbound: false }))
+  }
+  if (appConfig.platforms.wecom.enabled) {
+    hub.register(new WeComAdapter(appConfig, { listenInbound: false }))
   }
 
   logger.info('Mounted living-companion DSH plugin', {
@@ -102,15 +105,35 @@ export function apply(ctx: Context, config: Config): void {
 
   const isSessionActiveForCompanion = (sessionId?: string): boolean => {
     if (store.getConversationScope(sessionId)) return true
-    if (!appConfig.dsh.onlyBoundSessions) return true
+    const overrides = store.getRuntimeOverrides()
+    const onlyBound = overrides.onlyBoundSessions ?? appConfig.dsh.onlyBoundSessions
+    if (!onlyBound) return true
     if (!sessionId) return false
-    if (appConfig.dsh.boundSessionIds.includes(sessionId)) return true
+    const boundIds = overrides.boundSessionIds ?? appConfig.dsh.boundSessionIds
+    if (boundIds.includes(sessionId)) return true
     return sessionId === store.getDshSessionId() || sessionId === store.getRoamSessionId()
   }
 
   const registerScopedTool = (definition: ToolDefinition) =>
-    ctx.tools.register(definition, {
-      when: ({ agent }) => isSessionActiveForCompanion(agent.session.id),
+    ctx.tools.register({
+      ...definition,
+      async execute(args, exec) {
+        const scope = store.getConversationScope(exec.agent?.session?.id)
+        if (scope?.inboundId !== undefined && definition.name !== 'social_send_message' &&
+            definition.name !== 'memory_manage' && definition.name !== 'roam_history_query') {
+          if (definition.name === 'social_publish_post' && !scope.outboundPlatforms?.includes((args as { platform?: PlatformId } | null)?.platform as PlatformId)) {
+            return toToolOutput({ ok: false, error: '请先让主人明确指定要发布的平台和动作。' })
+          }
+          store.replies.noteSideEffect(scope.inboundId)
+        }
+        return definition.execute(args, exec)
+      },
+    }, {
+      when: ({ agent }) => {
+        const scope = store.getConversationScope(agent.session.id)
+        if (scope?.consolidation) return definition.name === 'memory_manage'
+        return isSessionActiveForCompanion(agent.session.id)
+      },
     })
 
   // Dynamic living persona prompt section (uses unique section name so it never
@@ -132,12 +155,12 @@ export function apply(ctx: Context, config: Config): void {
     defineTool({
       name: 'social_send_message',
       description:
-        '向主人在指定社交平台（qq、bilibili、douyin）发送一对一私聊消息。根据内容调性和当前场景选择最合适的平台，并保留该平台特有的语气。',
+        '向主人在指定社交平台（qq、bilibili、douyin、wecom）发送一对一私聊消息。根据内容调性和当前场景选择最合适的平台，并保留该平台特有的语气。',
       parameters: {
         platform: {
           type: 'string',
           required: true,
-          enum: ['qq', 'bilibili', 'douyin'],
+          enum: ['qq', 'bilibili', 'douyin', 'wecom'],
           description: '目标社交平台',
         },
         text: {
@@ -179,22 +202,40 @@ export function apply(ctx: Context, config: Config): void {
       },
       async execute(args, exec) {
         const scope = store.getConversationScope(exec.agent?.session?.id)
-        const umo = scope?.umo.startsWith(`${args.platform}:`) ? scope.umo : undefined
+        const platform = args.platform as PlatformId
+        const umo = scope?.umo.startsWith(`${platform}:`) ? scope.umo : undefined
+        if (scope?.inboundId !== undefined && !umo) {
+          if (!scope.outboundPlatforms?.includes(platform)) {
+            return toToolOutput({ ok: false, platform, umo: scope.umo, error: '请先让主人明确指定要发送的平台。' })
+          }
+          store.replies.noteSideEffect(scope.inboundId)
+        }
         const inboundId = umo ? scope?.inboundId : undefined
-        if (umo && inboundId !== undefined && (sendingReplies.has(inboundId) || store.hasOutboundAfter(umo, inboundId))) {
-          return toToolOutput({ ok: true, platform: args.platform, umo, status: 'already_sent' })
+        const job = inboundId === undefined ? null : store.replies.get(inboundId)
+        if (umo && inboundId !== undefined && (sendingReplies.has(inboundId) ||
+            (job ? job.state !== 'generating' : store.hasOutboundAfter(umo, inboundId)))) {
+          return toToolOutput({ ok: true, platform, umo, status: 'already_sent' })
+        }
+        const payload = {
+          text: args.text, link: args.link, imageUrl: args.imageUrl,
+          stickerId: args.stickerId, reason: args.reason,
+        }
+        if (!payload.text.trim() && !payload.link && !payload.imageUrl && !payload.stickerId) {
+          return toToolOutput({ ok: false, platform, umo: umo ?? '', error: '请提供要发送的内容。' })
+        }
+        const observeOnly = store.getRuntimeOverrides().observeMode ?? appConfig.outbox.observeMode
+        if (job && !store.replies.prepare(job.id, {
+          payload, rhythm: appConfig.rhythm, pace: scope?.pace ?? 'natural', observeOnly,
+        }, Date.now())) {
+          return toToolOutput({ ok: false, platform, umo: umo ?? '', error: '这轮回复已由另一发送处理。' })
         }
         if (inboundId !== undefined) sendingReplies.add(inboundId)
         try {
-          const res = await hub.sendToOwner(args.platform as PlatformId, {
-            text: args.text,
-            link: args.link,
-            imageUrl: args.imageUrl,
-            stickerId: args.stickerId,
-            reason: args.reason,
-          }, umo, umo && scope?.arrivedAt !== undefined
-            ? { timing: { elapsedMs: Math.max(0, Date.now() - scope.arrivedAt), pace: scope.pace } }
-            : undefined)
+          const res = await hub.sendToOwner(platform, payload, umo, {
+            timing: scope?.arrivedAt !== undefined && umo
+              ? { elapsedMs: Math.max(0, Date.now() - scope.arrivedAt), pace: scope.pace } : undefined,
+            replyJob: job ? { id: job.id, cursor: job.cursor, now: Date.now, observeOnly } : undefined,
+          })
           return toToolOutput({
             ok: res.ok,
             platform: res.platform,
@@ -375,12 +416,12 @@ export function apply(ctx: Context, config: Config): void {
     defineTool({
       name: 'douyin_roam',
       description:
-        '像真人一样在抖音（Douyin）网页端漫游：刷推荐信息流、搜索短视频、查看视频文案与评论、点赞、收藏、发评论。如遇到登录墙或验证会如实提示，不绕过验证。',
+        '像真人一样在抖音（Douyin）网页端漫游：刷推荐信息流、搜索短视频、查看视频文案与评论、点赞、收藏、发评论，或按需检查抖音私信。如遇到登录墙或验证会如实提示，不绕过验证。',
       parameters: {
         action: {
           type: 'string',
           required: true,
-          enum: ['browse_feed', 'search', 'inspect_video', 'like', 'bookmark', 'comment'],
+          enum: ['browse_feed', 'search', 'inspect_video', 'like', 'bookmark', 'comment', 'check_dm'],
           description: '要执行的抖音操作',
         },
         keyword: {
@@ -418,6 +459,15 @@ export function apply(ctx: Context, config: Config): void {
       async execute(args) {
         if (args.action === 'browse_feed') {
           const res = await hub.browseFeed('douyin', { limit: args.limit ?? 3 })
+          return toToolOutput<{ ok: boolean; status: string; items?: JsonVal; error?: string }>({
+            ok: res.ok,
+            status: res.status,
+            items: res.items as unknown as JsonVal,
+            ...(res.error ? { error: res.error } : {}),
+          })
+        }
+        if (args.action === 'check_dm') {
+          const res = await hub.checkDirectMessages('douyin', { emitInbound: false })
           return toToolOutput<{ ok: boolean; status: string; items?: JsonVal; error?: string }>({
             ok: res.ok,
             status: res.status,
@@ -523,6 +573,10 @@ export function apply(ctx: Context, config: Config): void {
         mood: { type: 'string', description: '当前心情描述，如"刚看完一个超神视频很兴奋"' },
         energy: { type: 'integer', description: '当前精力值 0-100' },
         activity: { type: 'string', description: '此刻正在做什么' },
+        eventId: {
+          type: 'string',
+          description: '可选：要更新状态的已有生活事件 ID（传入则会流转原事件状态，不再重复新建）',
+        },
         experienceTitle: { type: 'string', description: '可选：新生活事件标题' },
         experienceSummary: { type: 'string', description: '可选：新生活事件详细描述' },
         experienceStatus: {
@@ -534,6 +588,11 @@ export function apply(ctx: Context, config: Config): void {
           type: 'string',
           description: '可选：为什么想做、做了或决定不做的简短原因',
         },
+        markSharedEventIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：已经在聊天里跟主人分享过、需要标记为已分享的生活事件 ID 列表',
+        },
       },
       output: {
         schema: {
@@ -542,6 +601,7 @@ export function apply(ctx: Context, config: Config): void {
           properties: {
             ok: { type: 'boolean', required: true },
             moodState: { type: 'json', required: true },
+            relationshipState: { type: 'json' },
             lifeEvent: { type: 'json' },
           },
         },
@@ -553,8 +613,24 @@ export function apply(ctx: Context, config: Config): void {
           ...(args.energy !== undefined ? { energy: args.energy } : {}),
           ...(args.activity !== undefined ? { activity: args.activity } : {}),
         })
-        const lifeEvent =
-          args.experienceTitle && args.experienceSummary
+
+        for (const sharedId of args.markSharedEventIds ?? []) {
+          if (sharedId.trim()) {
+            store.markLifeEventShared(sharedId.trim())
+          }
+        }
+
+        const lifeEvent = args.eventId?.trim()
+          ? (store.updateLifeEventStatus(
+              args.eventId.trim(),
+              (args.experienceStatus as LifeEventStatus | undefined) ?? 'done',
+              {
+                reason: args.experienceReason,
+                summary: args.experienceSummary,
+                moodImpact: args.mood,
+              },
+            ) ?? undefined)
+          : args.experienceTitle && args.experienceSummary
             ? store.addLifeEvent({
                 kind: 'daily_experience',
                 platform: 'offline',
@@ -565,9 +641,15 @@ export function apply(ctx: Context, config: Config): void {
                 moodImpact: args.mood ?? moodState.mood,
               })
             : undefined
-        return toToolOutput<{ ok: boolean; moodState: JsonVal; lifeEvent?: JsonVal }>({
+        return toToolOutput<{
+          ok: boolean
+          moodState: JsonVal
+          relationshipState: JsonVal
+          lifeEvent?: JsonVal
+        }>({
           ok: true,
           moodState: moodState as unknown as JsonVal,
+          relationshipState: store.getRelationshipState() as unknown as JsonVal,
           ...(lifeEvent ? { lifeEvent: lifeEvent as unknown as JsonVal } : {}),
         })
       },
@@ -583,16 +665,20 @@ export function apply(ctx: Context, config: Config): void {
         action: {
           type: 'string',
           required: true,
-          enum: ['save', 'search', 'list'],
+          enum: ['save', 'search', 'list', 'replace', 'forget'],
           description: '记忆操作类型',
         },
         category: {
           type: 'string',
           description: 'save 时的分类，如 preference / habit / event / fact',
         },
+        memoryId: {
+          type: 'integer',
+          description: 'replace/forget 时的现有记忆 ID，请先从本轮记忆或 search 确认。',
+        },
         content: {
           type: 'string',
-          description: 'save 时的记忆正文',
+          description: 'save 时的记忆正文，或 replace 时更正后的完整正文',
         },
         importance: {
           type: 'integer',
@@ -627,6 +713,15 @@ export function apply(ctx: Context, config: Config): void {
       },
       async execute(args, exec) {
         const scope = store.getConversationScope(exec.agent?.session?.id)
+        if (args.action === 'replace' || args.action === 'forget') {
+          const content = args.action === 'replace' ? args.content?.trim() : undefined
+          if (!scope || !Number.isSafeInteger(args.memoryId) || (args.action === 'replace' && !content)) {
+            return toToolOutput({ ok: false, error: '请使用已确认的记忆 ID，并在更正时提供新内容。' })
+          }
+          const memory = store.reviseMemory(args.memoryId!, scope, content)
+          return memory ? toToolOutput({ ok: true, memory: memory as unknown as JsonVal })
+            : toToolOutput({ ok: false, error: '此轮未明确授权更正，或这条记忆已撤回、不属于当前会话。' })
+        }
         if (args.action === 'save') {
           if (!args.content?.trim()) {
             return toToolOutput<{ ok: boolean; error?: string }>({
@@ -640,9 +735,10 @@ export function apply(ctx: Context, config: Config): void {
             importance: args.importance ?? 6,
             tags: args.tags,
             umo: scope?.umo,
+            sourceMessageId: scope?.inboundId,
           })
           return toToolOutput<{ ok: boolean; memory?: JsonVal }>({
-            ok: true,
+            ok: !memory.retiredAt,
             memory: memory as unknown as JsonVal,
           })
         }
@@ -685,7 +781,7 @@ export function apply(ctx: Context, config: Config): void {
         },
         preferredPlatform: {
           type: 'string',
-          enum: ['qq', 'bilibili', 'douyin'],
+          enum: ['qq', 'bilibili', 'douyin', 'wecom'],
           description: 'create 时优先通过哪个平台兑现约定',
         },
         promiseId: {

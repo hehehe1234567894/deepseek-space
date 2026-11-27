@@ -90,4 +90,145 @@ describe('LivingStore', () => {
     store.setDshSessionId('session-abc123')
     expect(store.getDshSessionId()).toBe('session-abc123')
   })
+
+  it('transitions life event statuses via updateLifeEventStatus and marks events shared on outbound messages', () => {
+    store = new LivingStore(':memory:')
+    const planned = store.addLifeEvent({
+      id: 'evt-coffee-1',
+      kind: 'daily_experience',
+      platform: 'offline',
+      title: '下楼买一杯冰美式',
+      summary: '准备去街角咖啡店',
+      status: 'planned',
+    })
+    const unrelated = store.addLifeEvent({
+      id: 'evt-sketch-2',
+      kind: 'daily_experience',
+      platform: 'offline',
+      title: '晚上给画册线稿铺底色',
+      summary: '还要调整光影',
+      status: 'done',
+    })
+
+    const updated = store.updateLifeEventStatus(planned.id, 'skipped', {
+      reason: '外面突然下大雨了',
+      summary: '改天晴了再去买',
+    })
+    expect(updated).toMatchObject({
+      id: planned.id,
+      status: 'skipped',
+      reason: '外面突然下大雨了',
+      summary: '改天晴了再去买',
+    })
+    expect(store.updateLifeEventStatus('evt-missing', 'done')).toBeNull()
+    expect(store.listUnsharedLifeEvents(10)).toHaveLength(2)
+
+    // Observe-mode mock outbound should NOT mark live life events as shared
+    store.recordSocialMessage({
+      platform: 'qq',
+      umo: 'qq:private:10086',
+      direction: 'outbound',
+      senderId: 'self',
+      content: '[OBSERVE] 本来想下楼买一杯冰美式',
+    })
+    expect(store.listUnsharedLifeEvents(10)).toHaveLength(2)
+
+    // Real outbound message referencing the coffee event marks only that event shared
+    store.recordSocialMessage({
+      platform: 'qq',
+      umo: 'qq:private:10086',
+      direction: 'outbound',
+      senderId: 'self',
+      content: '本来打算下楼买一杯冰美式的，结果看外面下雨就算了',
+    })
+    const remainingUnshared = store.listUnsharedLifeEvents(10)
+    expect(remainingUnshared.map((e) => e.id)).toEqual([unrelated.id])
+  })
+
+  it('supports Chinese sentence n-gram memory recall, memory decay, decision logs, and atomic promise claims', () => {
+    store = new LivingStore(':memory:')
+
+    // Unsegmented Chinese sentence search
+    store.saveMemory({
+      category: 'preference',
+      content: '主人每次熬夜赶代码都会点一杯冰美式咖啡',
+      importance: 6,
+      tags: ['咖啡', '习惯'],
+    })
+    store.saveMemory({
+      category: 'core',
+      content: '主人最讨厌别人剧透悬疑电影结局',
+      importance: 9,
+      tags: ['电影'],
+    })
+    const recalled = store.searchMemories('昨天熬夜写代码想喝冰美式了', 5)
+    expect(recalled).toHaveLength(1)
+    expect(recalled[0]?.content).toContain('冰美式咖啡')
+
+    // Stale memory decay: decrements importance < 8, keeps importance >= 8 intact
+    const futureNow = new Date(Date.now() + 20 * 86_400_000)
+    const decayedCount = store.decayOldMemories(futureNow, { staleDays: 14, minImportance: 2 })
+    expect(decayedCount).toBe(1)
+    const afterDecay = store.listMemories(10)
+    expect(afterDecay.find((m) => m.content.includes('冰美式'))?.importance).toBe(5)
+    expect(afterDecay.find((m) => m.content.includes('剧透'))?.importance).toBe(9)
+
+    // Atomic claimDuePromises avoids double-claiming within lease window
+    const due = store.createPromise({
+      content: '九点提醒吃药',
+      dueAt: '2026-11-25T01:00:00.000Z',
+      preferredPlatform: 'qq',
+    })
+    const claimTime = new Date('2026-11-25T02:00:00.000Z')
+    const claimed1 = store.claimDuePromises(claimTime.toISOString(), 10)
+    expect(claimed1.map((p) => p.id)).toEqual([due.id])
+
+    // Claiming again 3 minutes later inside 10m lease -> empty
+    const claimed2 = store.claimDuePromises('2026-11-25T02:03:00.000Z', 10)
+    expect(claimed2).toHaveLength(0)
+
+    // Claiming 15 minutes later after lease expires -> reclaimed cleanly
+    const claimed3 = store.claimDuePromises('2026-11-25T02:15:00.000Z', 10)
+    expect(claimed3.map((p) => p.id)).toEqual([due.id])
+
+    // Decision logs & daily wakeup counting
+    const wakeNow = new Date()
+    store.recordDecisionLog({
+      kind: 'wakeup',
+      source: 'laya',
+      shouldWake: true,
+      impulse: 'roam_bilibili',
+      tone: 'bored',
+      summary: '醒了',
+      drives: store.getDriveState(),
+      createdAt: wakeNow.toISOString(),
+    })
+    store.recordDecisionLog({
+      kind: 'wakeup',
+      source: 'laya',
+      shouldWake: false,
+      impulse: 'rest',
+      tone: 'calm',
+      summary: '继续休息',
+      drives: store.getDriveState(),
+      createdAt: wakeNow.toISOString(),
+    })
+    expect(store.countTodayAutonomousWakes(8, wakeNow)).toBe(1)
+
+    // RuntimeOverrides & WorldContext round-trips
+    store.setRuntimeOverrides({ observeMode: true, features: { publicCommenting: false } })
+    expect(store.getRuntimeOverrides()).toMatchObject({
+      observeMode: true,
+      features: { publicCommenting: false },
+    })
+    store.setWorldContext({
+      city: '杭州',
+      weekdayLabel: '周三',
+      isWeekend: false,
+      lunarDate: '农历十月十七',
+      summaryText: '周三（工作日） | 农历十月十七 | 杭州当前天气：晴朗 16°C',
+      fetchedAt: wakeNow.toISOString(),
+    })
+    expect(store.getWorldContext()?.summaryText).toContain('杭州当前天气')
+  })
 })

@@ -20,6 +20,7 @@ export interface SendMessageResult {
   umo: string
   status?: 'sent' | 'observed' | 'login_required' | 'challenge_detected' | 'not_configured' | 'error'
   messageId?: string
+  certainty?: 'not_sent' | 'unknown'
   error?: string
 }
 
@@ -52,7 +53,7 @@ export interface RoamInteractResult {
   ok: boolean
   platform: PlatformId
   action: string
-  status: 'ok' | 'login_required' | 'challenge_detected' | 'not_supported' | 'error'
+  status: 'ok' | 'observed' | 'login_required' | 'challenge_detected' | 'not_supported' | 'error'
   detail?: string
   error?: string
 }
@@ -75,5 +76,9 @@ export interface SocialPlatformAdapter {
     action: string,
     opts?: { commentText?: string },
   ): Promise<RoamInteractResult>
+  checkDirectMessages?(opts?: {
+    emitInbound?: boolean
+    baselineOnly?: boolean
+  }): Promise<RoamBrowseResult>
   checkStatus?(): Promise<{ ready: boolean; detail: string }>
 }

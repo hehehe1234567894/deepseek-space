@@ -32,6 +32,7 @@ export interface WakeupEvaluationInput {
   canRoam: boolean
   enabledPlatforms: PlatformId[]
   suggestedInterest?: string
+  worldSummary?: string
 }
 
 export interface WakeupDecision {
@@ -506,8 +507,11 @@ function buildEditedContextPrompt(
   switch (decision.impulse) {
     case 'ambient_life_event': {
       const cat = decision.ambientEventCategory ?? 'random_thought'
+      const worldRef = input.worldSummary
+        ? `（现实环境参考：${input.worldSummary}，请确保你描述的天气/日子与此一致，不要晴天编下雨）`
+        : ''
       lines.push(
-        `此刻你身边的生活里自然发生了一件属于「${AMBIENT_LABELS[cat]}」的小插曲。请以第一人称自然地把它具体化并写进 \`life_update_state\`（必须与今日已有事件保持连贯，不要自相矛盾；今天已有事件：${input.recentLifeTitles.join('、') || '暂无'}）。`,
+        `此刻你身边的生活里自然发生了一件属于「${AMBIENT_LABELS[cat]}」的小插曲${worldRef}。请以第一人称自然地把它具体化并写进 \`life_update_state\`（必须与今日已有事件保持连贯，不要自相矛盾；今天已有事件：${input.recentLifeTitles.join('、') || '暂无'}）。`,
       )
       lines.push(
         '你可以顺手发一条简短动态（`social_publish_post`）或记在自己的个人日记里（`write`），不一定非要立刻私聊打扰主人。',

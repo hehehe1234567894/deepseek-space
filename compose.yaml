@@ -1,0 +1,34 @@
+name: deepseek-space
+
+x-space: &space
+  image: deepseek-space:local
+  build:
+    context: .
+  init: true
+  network_mode: host
+  restart: unless-stopped
+  security_opt:
+    - no-new-privileges:true
+  cap_drop: [ALL]
+  volumes:
+    - state:/state
+
+services:
+  panel:
+    <<: *space
+    entrypoint: ["xvfb-run", "-a", "/opt/deepseek-space/deploy/run"]
+    command: ["accounts", "web"]
+    environment:
+      DSH_SPACE_ACCOUNTS_PORT: "${DSH_SPACE_ACCOUNTS_PORT:-3790}"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:' + process.env.DSH_SPACE_ACCOUNTS_PORT + '/api/accounts').then(r => process.exit(r.status === 401 ? 0 : 1), () => process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+  companion:
+    <<: *space
+    command: ["daemon"]
+    stop_grace_period: 30s
+
+volumes:
+  state:

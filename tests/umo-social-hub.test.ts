@@ -22,7 +22,13 @@ describe('UMO & SocialHub', () => {
       chatType: 'private',
       targetId: '998877',
     })
+    expect(parseUmo('wecom:private:zhangsan')).toEqual({
+      platform: 'wecom',
+      chatType: 'private',
+      targetId: 'zhangsan',
+    })
     expect(resolveOwnerUmo('douyin', cfg.owner.channels)).toBe('douyin:private:dy_9988')
+    expect(resolveOwnerUmo('wecom', cfg.owner.channels)).toBe('wecom:private:zhangsan')
     expect(() => parseUmo('invalid')).toThrow()
   })
 
@@ -89,6 +95,12 @@ describe('UMO & SocialHub', () => {
     const hub = new SocialHub(cfg, store)
 
     const sendSpy = vi.fn()
+    const interactSpy = vi.fn(async () => ({
+      ok: true,
+      platform: 'bilibili' as const,
+      action: 'coin',
+      status: 'ok' as const,
+    }))
     const postSpy = vi.fn(async () => ({
       ok: true,
       platform: 'bilibili' as const,
@@ -109,11 +121,22 @@ describe('UMO & SocialHub', () => {
       stop: async () => undefined,
       sendMessage: sendSpy,
       publishPost: postSpy,
+      interact: interactSpy,
     })
 
     const obsSend = await hub.sendToOwner('bilibili', { text: '观察模式测试' })
     expect(obsSend.status).toBe('observed')
     expect(sendSpy).not.toHaveBeenCalled()
+    expect(store.getProactiveState().lastContactByPlatform.bilibili).toBeTruthy()
+
+    const obsCoin = await hub.interactItem('bilibili', 'BV1xx411c7mD', 'coin')
+    expect(obsCoin.ok).toBe(true)
+    expect(obsCoin.status).toBe('observed')
+
+    const obsFav = await hub.interactItem('bilibili', 'BV1xx411c7mD', 'favorite')
+    expect(obsFav.ok).toBe(true)
+    expect(obsFav.status).toBe('observed')
+    expect(interactSpy).not.toHaveBeenCalled()
 
     const obsPost = await hub.publishPost('bilibili', '观察动态')
     expect(obsPost.status).toBe('observed')
@@ -127,11 +150,16 @@ describe('UMO & SocialHub', () => {
     expect(live2.ok).toBe(false)
     expect(live2.error).toContain('Daily safety limit reached')
 
-    // Feature toggle publicPosting: false blocks posting
-    cfg.features.publicPosting = false
-    const disabledPost = await hub.publishPost('bilibili', '关掉开关后')
-    expect(disabledPost.ok).toBe(false)
-    expect(disabledPost.status).toBe('not_supported')
+    // Live runtimeOverrides immediately override static config in SocialHub
+    store.setRuntimeOverrides({ observeMode: true, features: { publicPosting: true } })
+    const liveOverrideObs = await hub.publishPost('bilibili', '实时切换成试运行后')
+    expect(liveOverrideObs.ok).toBe(true)
+    expect(liveOverrideObs.status).toBe('observed')
+
+    store.setRuntimeOverrides({ observeMode: false, features: { publicPosting: false } })
+    const liveOverrideBlocked = await hub.publishPost('bilibili', '实时关掉发布开关')
+    expect(liveOverrideBlocked.ok).toBe(false)
+    expect(liveOverrideBlocked.status).toBe('not_supported')
   })
 
   it('splits proactive long messages into sequential short bubbles and attaches image only once', async () => {

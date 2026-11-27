@@ -3,6 +3,7 @@ import { createLogger } from '../logger.js'
 import type { LivingStore } from '../storage/living-store.js'
 import type {
   AppConfig,
+  FeaturesConfig,
   OutboundPayload,
   PlatformId,
   RhythmConfig,
@@ -35,6 +36,14 @@ export class SocialHub {
 
   register(adapter: SocialPlatformAdapter): void {
     this.adapters.set(adapter.id, adapter)
+  }
+
+  private isObserveMode(): boolean {
+    return this.store.getRuntimeOverrides().observeMode ?? this.config.outbox.observeMode
+  }
+
+  private isFeatureEnabled(key: keyof FeaturesConfig): boolean {
+    return this.store.getRuntimeOverrides().features?.[key] ?? this.config.features[key]
   }
 
   getAdapter(platform: PlatformId): SocialPlatformAdapter | undefined {
@@ -71,10 +80,24 @@ export class SocialHub {
       rhythmOverride?: RhythmConfig
       timing?: { elapsedMs: number; pace?: ReplyPace }
       isActive?: () => boolean
+      replyJob?: {
+        id: number
+        cursor: number
+        now: () => number
+        observeOnly?: boolean
+        onTiming?: (timing: { pacingMs: number; platformSendMs: number }) => void
+      }
     },
   ): Promise<SendMessageResult> {
+    const job = opts?.replyJob
+    const deferUnavailable = () => {
+      if (job && this.store.replies.beginPart(job.id, job.cursor, job.now())) {
+        this.store.replies.fail(job.id, 'sending', true, job.now(), 'platform_unavailable')
+      }
+    }
     const adapter = this.adapters.get(platform)
     if (!adapter) {
+      deferUnavailable()
       return {
         ok: false,
         platform,
@@ -86,6 +109,7 @@ export class SocialHub {
 
     const umo = explicitUmo ?? resolveOwnerUmo(platform, this.config.owner.channels)
     if (!umo) {
+      deferUnavailable()
       return {
         ok: false,
         platform,
@@ -110,11 +134,16 @@ export class SocialHub {
     const unsent: SendMessageResult = { ok: false, platform, umo, status: 'error', error: 'No message delivered.' }
     if (!active()) return unsent
 
-    if (this.config.outbox.observeMode) {
+    if (job?.observeOnly || this.isObserveMode()) {
       const content = combinedText || (stickerSource || message.imageUrl ? '' : stickerId ? fallback : '')
       if (!content && !stickerSource && !message.imageUrl) return unsent
       logger.info(`[OBSERVE] Planned outbound DM on ${platform}`, { umo, preview: content.slice(0, 120) })
-      record(`[OBSERVE] ${content}`, [message.imageUrl, stickerSource].filter((item): item is string => Boolean(item)))
+      const media = [message.imageUrl, stickerSource].filter((item): item is string => Boolean(item))
+      if (job) {
+        this.store.recordObservedReply(job.id, job.now(), {
+          platform, umo, direction: 'outbound', senderId: 'self', content: `[OBSERVE] ${content}`, media,
+        })
+      } else record(`[OBSERVE] ${content}`, media)
       return { ok: true, platform, umo, status: 'observed' }
     }
 
@@ -128,19 +157,51 @@ export class SocialHub {
     const delivered: string[] = []
     const media: string[] = []
     let result = unsent
+    let cursor = 0
+    let pacingMs = 0
+    let platformSendMs = 0
+    const send = async (part: OutboundPayload, source?: string): Promise<SendMessageResult> => {
+      const index = cursor++
+      if (job && index < job.cursor) return { ok: true, platform, umo, status: 'sent' }
+      if (job && !this.store.replies.beginPart(job.id, index, job.now())) return unsent
+      const startedAt = job?.now() ?? 0
+      const result = await sendWithinDeadline(() => adapter.sendMessage(umo, {
+        ...part, ...(job ? { requireAcknowledgement: true } : {}),
+      }), unsent)
+      if (job) {
+        platformSendMs += Math.max(0, job.now() - startedAt)
+        if (!result.ok || result.certainty === 'unknown') {
+          this.store.replies.fail(job.id, 'sending', result.certainty === 'not_sent' || result.status === 'not_configured', job.now(), 'platform_send')
+          return result.ok ? { ...unsent, certainty: 'unknown' } : result
+        }
+        this.store.recordReplyPart(job.id, index, job.now(), {
+          platform, umo, direction: 'outbound', senderId: 'self',
+          content: part.text, media: source ? [source] : [],
+        })
+      }
+      return result
+    }
+    const finish = (result: SendMessageResult): SendMessageResult => {
+      if (job && result.ok) this.store.replies.finish(job.id, 'ready', job.now())
+      return result
+    }
     try {
       for (const [index, step] of steps.entries()) {
         if (!active()) return unsent
         if (step.kind === 'typing') {
-          void adapter.sendTyping?.(umo).catch(() => undefined)
+          if (!job || cursor >= job.cursor) void adapter.sendTyping?.(umo).catch(() => undefined)
         } else if (step.kind === 'delay') {
-          await this.sleepFn(step.delayMs)
+          if (!job || cursor >= job.cursor) {
+            const startedAt = job?.now() ?? 0
+            await this.sleepFn(step.delayMs)
+            if (job) pacingMs += Math.max(0, job.now() - startedAt)
+          }
         } else {
           const isLast = index === lastTextIndex
           const bubble = isLast && bodyText && link ? `${step.content}\n${link}` : step.content
           const imageUrl = isLast ? message.imageUrl : undefined
           if (!bubble && !imageUrl) continue
-          result = await adapter.sendMessage(umo, { ...message, text: bubble, imageUrl })
+          result = await send({ ...message, text: bubble, imageUrl }, imageUrl)
           if (!result.ok) return result
           delivered.push(bubble)
           if (imageUrl) media.push(imageUrl)
@@ -150,20 +211,22 @@ export class SocialHub {
       if (stickerSource && active()) {
         const image = await resolveStickerMedia(stickerSource)
         if (image && active()) {
-          const sticker = await adapter.sendMessage(umo, { text: '', stickerMedia: image }).catch(() => unsent)
+          const sticker = await send({ text: '', stickerMedia: image }, stickerSource)
           if (sticker.ok) {
             media.push(stickerSource)
-            return result.ok ? result : sticker
+            return finish(result.ok ? result : sticker)
           }
+          if (job) return sticker
         }
       }
       if (!result.ok && stickerId && active()) {
-        result = await adapter.sendMessage(umo, { text: fallback })
+        result = await send({ text: fallback })
         if (result.ok) delivered.push(fallback)
       }
-      return result
+      return finish(result)
     } finally {
-      if (delivered.length || media.length) record(delivered.join('\n'), media)
+      job?.onTiming?.({ pacingMs, platformSendMs })
+      if (!job && (delivered.length || media.length)) record(delivered.join('\n'), media)
     }
   }
 
@@ -182,7 +245,7 @@ export class SocialHub {
       }
     }
 
-    if (!this.config.features.publicPosting) {
+    if (!this.isFeatureEnabled('publicPosting')) {
       return {
         ok: false,
         platform,
@@ -191,7 +254,7 @@ export class SocialHub {
       }
     }
 
-    if (this.config.outbox.observeMode) {
+    if (this.isObserveMode()) {
       logger.info(`[OBSERVE] Planned public post on ${platform}`, { preview: content.slice(0, 120) })
       this.store.addLifeEvent({
         kind: 'social_post',
@@ -360,7 +423,7 @@ export class SocialHub {
     }
 
     const mappedAction = mapActionName(action)
-    if (mappedAction === 'commented' && !this.config.features.publicCommenting) {
+    if (mappedAction === 'commented' && !this.isFeatureEnabled('publicCommenting')) {
       return {
         ok: false,
         platform,
@@ -369,13 +432,13 @@ export class SocialHub {
         error: 'Feature features.publicCommenting is disabled in config.yaml.',
       }
     }
-    if (this.config.outbox.observeMode && (mappedAction === 'commented' || mappedAction === 'liked')) {
+    if (this.isObserveMode() && mappedAction !== 'viewed') {
       logger.info(`[OBSERVE] Planned interaction ${action} on ${platform}`, { target, commentText: opts?.commentText })
       return {
         ok: true,
         platform,
         action,
-        status: 'ok',
+        status: 'observed',
         detail: `[OBSERVE] Planned ${action} on ${target}`,
       }
     }
@@ -418,6 +481,23 @@ export class SocialHub {
     }
     return result
   }
+
+  async checkDirectMessages(
+    platform: PlatformId,
+    opts?: { emitInbound?: boolean; baselineOnly?: boolean },
+  ): Promise<RoamBrowseResult> {
+    const adapter = this.adapters.get(platform)
+    if (!adapter || !adapter.checkDirectMessages) {
+      return {
+        ok: false,
+        platform,
+        status: 'not_supported',
+        items: [],
+        error: `Platform ${platform} does not support checking DMs on demand.`,
+      }
+    }
+    return adapter.checkDirectMessages(opts)
+  }
 }
 
 function mapActionName(action: string): 'viewed' | 'liked' | 'coined' | 'favorited' | 'commented' {
@@ -426,4 +506,24 @@ function mapActionName(action: string): 'viewed' | 'liked' | 'coined' | 'favorit
   if (action === 'favorite' || action === 'bookmark') return 'favorited'
   if (action === 'comment') return 'commented'
   return 'viewed'
+}
+
+
+async function sendWithinDeadline(
+  operation: () => Promise<SendMessageResult>,
+  unsent: SendMessageResult,
+): Promise<SendMessageResult> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      operation(),
+      new Promise<SendMessageResult>((resolve) => {
+        timer = setTimeout(() => resolve({ ...unsent, certainty: 'unknown', error: 'Platform send timed out.' }), 8000)
+      }),
+    ])
+  } catch {
+    return { ...unsent, certainty: 'unknown', error: 'Platform send did not acknowledge delivery.' }
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
 }

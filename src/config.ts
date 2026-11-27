@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import yaml from 'yaml'
+import { readAccountSettings, readReplyPreferences } from './accounts/account-settings.js'
 import type { AppConfig, PersonaConfig, PlatformId } from './types.js'
 
 const ENV_PATTERN = /\$\{([A-Z0-9_]+)\}/g
@@ -60,6 +61,10 @@ export function resolveConfigFile(explicitPath?: string, cwd: string = process.c
   throw new Error(`No configuration file found. Checked: ${candidates.join(', ')}`)
 }
 
+export function resolveHarnessWorkspace(appRoot: string): string {
+  return path.resolve(appRoot, process.env.DSH_SPACE_WORKSPACE || '.')
+}
+
 export function resolvePersonaFile(configuredPath: string, baseDir: string): string {
   const resolved = path.isAbsolute(configuredPath)
     ? configuredPath
@@ -87,6 +92,20 @@ function asBool(value: unknown, fallback: boolean): boolean {
   return typeof value === 'boolean' ? value : fallback
 }
 
+function defaultBrowserExecutable(): string {
+  if (process.platform !== 'win32') return '/usr/bin/google-chrome'
+  const directories = [process.env.LOCALAPPDATA, process.env.ProgramFiles, process.env['ProgramFiles(x86)']]
+  const browsers = ['Google/Chrome/Application/chrome.exe', 'Microsoft/Edge/Application/msedge.exe']
+  for (const browser of browsers) {
+    for (const directory of directories) {
+      if (!directory) continue
+      const executable = path.join(directory, browser)
+      if (fs.existsSync(executable)) return executable
+    }
+  }
+  return 'chrome.exe'
+}
+
 function asNum(value: unknown, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback
 }
@@ -98,6 +117,16 @@ function asStringArray(value: unknown, fallback: string[]): string[] {
 
 function resolveRelativePath(baseDir: string, target: string): string {
   return path.isAbsolute(target) ? target : path.resolve(baseDir, target)
+}
+
+function selectedHarnessCli(baseDir: string): string | undefined {
+  const file = path.join(baseDir, '.harness-runtime.json')
+  if (!fs.existsSync(file)) return
+  const selection = JSON.parse(fs.readFileSync(file, 'utf8')) as { mode?: unknown; cliPath?: unknown } | null
+  if (selection?.mode === 'separate') return
+  if (selection?.mode === 'existing' && typeof selection.cliPath === 'string' && path.isAbsolute(selection.cliPath) &&
+      fs.statSync(selection.cliPath, { throwIfNoEntry: false })?.isFile()) return selection.cliPath
+  throw new Error('找不到之前选择的 Harness。在 Windows 中运行 deepseek-space.cmd setup 重新选择。')
 }
 
 export function loadAppConfig(explicitPath?: string, cwd: string = process.cwd()): AppConfig {
@@ -118,12 +147,25 @@ export function loadAppConfig(explicitPath?: string, cwd: string = process.cwd()
   const qq = (platforms.qq as Record<string, unknown> | undefined) ?? {}
   const bilibili = (platforms.bilibili as Record<string, unknown> | undefined) ?? {}
   const douyin = (platforms.douyin as Record<string, unknown> | undefined) ?? {}
-  const rhythm = data.rhythm ?? {}
+  const wecom = (platforms.wecom as Record<string, unknown> | undefined) ?? {}
+  const qqAccount = readAccountSettings(resolvedPath, 'qq')
+  const qqMode = qqAccount.mode ?? (qq.mode === 'official_v2' ? 'official_v2' : 'onebot_v11')
+  const officialQqAppId = qqAccount.officialAppId ?? asRawString(qq.officialAppId)
+  const legacyQqOwner = qqMode === (qq.mode === 'official_v2' ? 'official_v2' : 'onebot_v11')
+    ? asRawString(ownerChannels.qq) : ''
+  const officialQqOwner = qqAccount.officialOwnerAppId === officialQqAppId
+    ? qqAccount.officialOwnerId ?? '' : !qqAccount.officialAppId ? legacyQqOwner : ''
+  const bilibiliAccount = readAccountSettings(resolvedPath, 'bilibili')
+  const douyinAccount = readAccountSettings(resolvedPath, 'douyin')
+  const rhythm: Record<string, unknown> = { ...data.rhythm, ...readReplyPreferences(resolvedPath) }
   const proactive = data.proactive ?? {}
   const system1 = data.system1 ?? {}
   const outbox = data.outbox ?? {}
   const dailyLimits = (outbox.dailyLimits as Record<string, unknown> | undefined) ?? {}
   const features = data.features ?? {}
+  const vision = data.vision ?? {}
+  const worldContext = data.worldContext ?? {}
+  const dashboard = data.dashboard ?? {}
 
   const quietRaw = Array.isArray(proactive.quietHours) ? proactive.quietHours : [0, 7]
   const quietStart = asNum(quietRaw[0], 0)
@@ -151,8 +193,9 @@ export function loadAppConfig(explicitPath?: string, cwd: string = process.cwd()
     baseDir,
     dsh: {
       provider: asString(dsh.provider, 'deepseek-official'),
-      model: asString(dsh.model, 'deepseek-v4-flash'),
+      model: asString(dsh.model, 'deepseek-flash'),
       dshHome: resolveRelativePath(baseDir, asString(dsh.dshHome, './.dsh-home')),
+      cliPath: selectedHarnessCli(baseDir),
       permissionMode:
         dsh.permissionMode === 'read-only' ||
         dsh.permissionMode === 'workspace-write' ||
@@ -176,29 +219,36 @@ export function loadAppConfig(explicitPath?: string, cwd: string = process.cwd()
       ),
     },
     browser: {
-      executablePath: asString(browser.executablePath, '/usr/bin/google-chrome'),
+      executablePath: asString(browser.executablePath, defaultBrowserExecutable()),
       headless: asBool(browser.headless, true),
       slowMoMs: Math.max(0, asNum(browser.slowMoMs, 120)),
     },
     owner: {
       name: asString(owner.name, '主人'),
       channels: {
-        qq: asRawString(ownerChannels.qq),
-        bilibiliUid: asRawString(ownerChannels.bilibiliUid),
-        douyinName: asRawString(ownerChannels.douyinName),
-        douyinUid: asRawString(ownerChannels.douyinUid),
+        qq: qqMode === 'official_v2' ? officialQqOwner : qqAccount.ownerId ?? legacyQqOwner,
+        bilibiliUid: bilibiliAccount.ownerUid ?? asRawString(ownerChannels.bilibiliUid),
+        douyinName: douyinAccount.ownerName ?? asRawString(ownerChannels.douyinName),
+        douyinUid: douyinAccount.ownerUid ?? asRawString(ownerChannels.douyinUid),
+        wecomUserId: asRawString(ownerChannels.wecomUserId),
       },
     },
     platforms: {
       qq: {
         enabled: asBool(qq.enabled, true),
-        mode: qq.mode === 'official_v2' ? 'official_v2' : 'onebot_v11',
-        onebotWsUrl: qq.onebotWsUrl === '' ? '' : asString(qq.onebotWsUrl, 'ws://127.0.0.1:3001'),
-        onebotHttpUrl: qq.onebotHttpUrl === '' ? '' : asString(qq.onebotHttpUrl, 'http://127.0.0.1:3000'),
-        onebotAccessToken: asRawString(qq.onebotAccessToken),
-        officialAppId: asRawString(qq.officialAppId),
-        officialClientSecret: asRawString(qq.officialClientSecret),
+        mode: qqMode === 'official_v2' ? 'official_v2' : 'onebot_v11',
+        onebotWsUrl: qqAccount.onebotWsUrl ?? (qq.onebotWsUrl === '' ? '' : asString(qq.onebotWsUrl, 'ws://127.0.0.1:3001')),
+        onebotHttpUrl: qqAccount.onebotHttpUrl ?? (qq.onebotHttpUrl === '' ? '' : asString(qq.onebotHttpUrl, 'http://127.0.0.1:3000')),
+        onebotAccessToken: qqAccount.onebotAccessToken ?? asRawString(qq.onebotAccessToken),
+        onebotReverseWsHost: asString(qq.onebotReverseWsHost, '127.0.0.1'),
+        onebotReverseWsPort: qqAccount.onebotReverseWsPort !== undefined ? Number(qqAccount.onebotReverseWsPort) : Math.max(0, asNum(qq.onebotReverseWsPort, 0)),
+        onebotReverseWsPath: asString(qq.onebotReverseWsPath, '/onebot/v11/ws'),
+        officialAppId: officialQqAppId,
+        officialClientSecret: qqAccount.officialClientSecret ?? asRawString(qq.officialClientSecret),
         officialApiBase: asString(qq.officialApiBase, 'https://api.sgroup.qq.com'),
+        officialWebhookHost: asString(qq.officialWebhookHost, '127.0.0.1'),
+        officialWebhookPort: qqAccount.officialWebhookPort !== undefined ? Number(qqAccount.officialWebhookPort) : Math.max(0, asNum(qq.officialWebhookPort, 0)),
+        officialWebhookPath: asString(qq.officialWebhookPath, '/qq/webhook'),
         enableQzoneBrowser: asBool(qq.enableQzoneBrowser, true),
       },
       bilibili: {
@@ -211,6 +261,7 @@ export function loadAppConfig(explicitPath?: string, cwd: string = process.cwd()
           '数码测评',
           '日常Vlog',
         ]),
+        pollInboundSeconds: Math.max(0, asNum(bilibili.pollInboundSeconds, 60)),
       },
       douyin: {
         enabled: asBool(douyin.enabled, true),
@@ -219,6 +270,19 @@ export function loadAppConfig(explicitPath?: string, cwd: string = process.cwd()
           '搞笑日常',
           '小猫小狗',
         ]),
+        pollInboundMinutes: Math.max(0, asNum(douyin.pollInboundMinutes, 0)),
+      },
+      wecom: {
+        enabled: asBool(wecom.enabled, false),
+        corpId: asRawString(wecom.corpId),
+        agentId: asRawString(wecom.agentId),
+        corpSecret: asRawString(wecom.corpSecret),
+        token: asRawString(wecom.token),
+        encodingAesKey: asRawString(wecom.encodingAesKey),
+        webhookHost: asString(wecom.webhookHost, '127.0.0.1'),
+        webhookPort: Math.max(0, asNum(wecom.webhookPort, 0)),
+        webhookPath: asString(wecom.webhookPath, '/wecom/callback'),
+        apiBase: asString(wecom.apiBase, 'https://qyapi.weixin.qq.com'),
       },
     },
     rhythm: {
@@ -230,6 +294,7 @@ export function loadAppConfig(explicitPath?: string, cwd: string = process.cwd()
       typingEnabled: asBool(rhythm.typingEnabled, true),
       interMessageMinSeconds: minGap,
       interMessageMaxSeconds: maxGap,
+      inboundDebounceMs: Math.max(0, asNum(rhythm.inboundDebounceMs, 650)),
       firstReplyMaxMs: Math.min(5_000, Math.max(0, asNum(rhythm.firstReplyMaxMs, 2600))),
       decisionTimeoutMs: Math.min(800, Math.max(50, asNum(rhythm.decisionTimeoutMs, 400))),
     },
@@ -259,6 +324,7 @@ export function loadAppConfig(explicitPath?: string, cwd: string = process.cwd()
         maxPublicCommentsPerDay: Math.max(0, asNum(dailyLimits.maxPublicCommentsPerDay, 2)),
         maxPublicPostsPerDay: Math.max(0, asNum(dailyLimits.maxPublicPostsPerDay, 2)),
         maxLikesPerDay: Math.max(0, asNum(dailyLimits.maxLikesPerDay, 15)),
+        maxDailyAutonomousWakes: Math.max(0, asNum(dailyLimits.maxDailyAutonomousWakes, 24)),
       },
     },
     features: {
@@ -267,6 +333,33 @@ export function loadAppConfig(explicitPath?: string, cwd: string = process.cwd()
       ambientLifeEvents: asBool(features.ambientLifeEvents, true),
       publicPosting: asBool(features.publicPosting, true),
       publicCommenting: asBool(features.publicCommenting, false),
+      memoryConsolidation: asBool(features.memoryConsolidation, true),
+    },
+    vision: {
+      enabled: asBool(vision.enabled, false),
+      baseUrl: asRawString(vision.baseUrl),
+      apiKey: asRawString(vision.apiKey),
+      model: asRawString(vision.model),
+      timeoutMs: Math.max(1000, asNum(vision.timeoutMs, 12_000)),
+      maxImagesPerTurn: Math.max(1, asNum(vision.maxImagesPerTurn, 3)),
+    },
+    worldContext: {
+      enabled: asBool(worldContext.enabled, false),
+      city: asRawString(worldContext.city),
+      ...(typeof worldContext.latitude === 'number' && Number.isFinite(worldContext.latitude)
+        ? { latitude: worldContext.latitude }
+        : {}),
+      ...(typeof worldContext.longitude === 'number' && Number.isFinite(worldContext.longitude)
+        ? { longitude: worldContext.longitude }
+        : {}),
+      weatherCacheMinutes: Math.max(5, asNum(worldContext.weatherCacheMinutes, 60)),
+      timeoutMs: Math.max(1000, asNum(worldContext.timeoutMs, 5000)),
+    },
+    dashboard: {
+      enabled: asBool(dashboard.enabled, false),
+      host: asString(dashboard.host, '127.0.0.1'),
+      port: Math.max(0, asNum(dashboard.port, 3789)),
+      authToken: asRawString(dashboard.authToken),
     },
   }
 }
@@ -336,6 +429,11 @@ export function loadPersonaConfig(personaPath: string): PersonaConfig {
         role: '碎片娱乐与探店分享',
         tone: '简短直接、带点吐槽',
         suitableFor: '私信分享搞笑短视频、美食探店、萌宠视频',
+      }),
+      wecom: readEtiquette('wecom', {
+        role: '微信直达提醒（通过企业微信微信插件）',
+        tone: '温暖简洁、适合日常快速打招呼与重要提醒',
+        suitableFor: '重要日程约定提醒、在微信里直接聊天',
       }),
     },
   }

@@ -1,4 +1,4 @@
-export type PlatformId = 'qq' | 'bilibili' | 'douyin'
+export type PlatformId = 'qq' | 'bilibili' | 'douyin' | 'wecom'
 
 export type ChatType = 'private' | 'feed' | 'post'
 
@@ -12,6 +12,7 @@ export interface DshSettingsConfig {
   provider: string
   model: string
   dshHome: string
+  cliPath?: string
   permissionMode: 'read-only' | 'workspace-write' | 'danger-full-access'
   onlyBoundSessions: boolean
   boundSessionIds: string[]
@@ -28,6 +29,7 @@ export interface OwnerChannelsConfig {
   bilibiliUid: string
   douyinName: string
   douyinUid: string
+  wecomUserId?: string
 }
 
 export interface QQPlatformConfig {
@@ -36,10 +38,29 @@ export interface QQPlatformConfig {
   onebotWsUrl: string
   onebotHttpUrl: string
   onebotAccessToken: string
+  onebotReverseWsHost?: string
+  onebotReverseWsPort?: number
+  onebotReverseWsPath?: string
   officialAppId: string
   officialClientSecret: string
   officialApiBase: string
+  officialWebhookHost?: string
+  officialWebhookPort?: number
+  officialWebhookPath?: string
   enableQzoneBrowser: boolean
+}
+
+export interface WeComPlatformConfig {
+  enabled: boolean
+  corpId: string
+  agentId: string
+  corpSecret: string
+  token: string
+  encodingAesKey: string
+  webhookHost: string
+  webhookPort: number
+  webhookPath: string
+  apiBase: string
 }
 
 export interface BilibiliPlatformConfig {
@@ -48,11 +69,13 @@ export interface BilibiliPlatformConfig {
   biliJct: string
   dedeUserId: string
   defaultInterests: string[]
+  pollInboundSeconds?: number
 }
 
 export interface DouyinPlatformConfig {
   enabled: boolean
   defaultInterests: string[]
+  pollInboundMinutes?: number
 }
 
 export interface RhythmConfig {
@@ -61,6 +84,7 @@ export interface RhythmConfig {
   typingEnabled: boolean
   interMessageMinSeconds: number
   interMessageMaxSeconds: number
+  inboundDebounceMs?: number
   firstReplyMaxMs?: number
   decisionTimeoutMs?: number
 }
@@ -87,11 +111,37 @@ export interface DailySafetyLimitsConfig {
   maxPublicCommentsPerDay: number
   maxPublicPostsPerDay: number
   maxLikesPerDay: number
+  maxDailyAutonomousWakes?: number
 }
 
 export interface OutboxConfig {
   observeMode: boolean
   dailyLimits: DailySafetyLimitsConfig
+}
+
+export interface VisionConfig {
+  enabled: boolean
+  baseUrl: string
+  apiKey: string
+  model: string
+  timeoutMs: number
+  maxImagesPerTurn: number
+}
+
+export interface WorldContextConfig {
+  enabled: boolean
+  city: string
+  latitude?: number
+  longitude?: number
+  weatherCacheMinutes: number
+  timeoutMs: number
+}
+
+export interface DashboardConfig {
+  enabled: boolean
+  host: string
+  port: number
+  authToken: string
 }
 
 export interface FeaturesConfig {
@@ -100,6 +150,7 @@ export interface FeaturesConfig {
   ambientLifeEvents: boolean
   publicPosting: boolean
   publicCommenting: boolean
+  memoryConsolidation: boolean
 }
 
 export interface AppConfig {
@@ -121,6 +172,7 @@ export interface AppConfig {
     qq: QQPlatformConfig
     bilibili: BilibiliPlatformConfig
     douyin: DouyinPlatformConfig
+    wecom: WeComPlatformConfig
   }
   rhythm: RhythmConfig
   stickers?: Record<string, string>
@@ -128,6 +180,9 @@ export interface AppConfig {
   system1: System1Config
   outbox: OutboxConfig
   features: FeaturesConfig
+  vision: VisionConfig
+  worldContext: WorldContextConfig
+  dashboard: DashboardConfig
 }
 
 export interface DailyScheduleSlot {
@@ -252,6 +307,9 @@ export interface MemoryRecord {
   tags: string[]
   createdAt: string
   updatedAt: string
+  confirmedAt?: string
+  sourceMessageId?: number
+  retiredAt?: string
 }
 
 export type LifeEventStatus = 'planned' | 'done' | 'skipped'
@@ -326,6 +384,7 @@ export interface OutboundPayload {
   imageUrl?: string
   stickerId?: string
   stickerMedia?: string
+  requireAcknowledgement?: boolean
   reason?: string
 }
 
@@ -334,8 +393,11 @@ export interface InboundSocialEvent {
   umo: string
   senderId: string
   senderName?: string
+  eventKind?: 'message' | 'poke'
   replyToMessageId?: string
   quotedText?: string
+  /** Owner-authored text, separate from card titles and media descriptions. */
+  authoredText?: string
   text: string
   imageUrls?: string[]
   rawId?: string
@@ -346,3 +408,44 @@ export type RhythmStep =
   | { kind: 'typing'; delayMs?: number }
   | { kind: 'delay'; delayMs: number }
   | { kind: 'text'; content: string }
+
+export interface WorldContextSnapshot {
+  city: string
+  weatherText?: string
+  temperatureC?: number
+  apparentTemperatureC?: number
+  weatherCode?: number
+  weekdayLabel: string
+  isWeekend: boolean
+  lunarDate: string
+  holidayName?: string
+  summaryText: string
+  fetchedAt: string
+}
+
+export interface DecisionLogRecord {
+  id: number
+  kind: 'wakeup' | 'consolidation' | 'alert' | 'guard'
+  source: string
+  shouldWake: boolean
+  impulse: string
+  tone: string
+  summary: string
+  drives: Partial<DriveState>
+  createdAt: string
+}
+
+export interface RuntimeOverrides {
+  observeMode?: boolean
+  features?: Partial<FeaturesConfig>
+  onlyBoundSessions?: boolean
+  boundSessionIds?: string[]
+  updatedAt?: string
+}
+
+export interface HealthAlert {
+  platform: PlatformId
+  code: string
+  message: string
+  at: string
+}

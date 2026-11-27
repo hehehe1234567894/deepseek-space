@@ -1,0 +1,20 @@
+[Unit]
+Description=DeepSeek Space — Living Multi-Platform AI Companion Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/ubuntu/PersonProject/deepseek-space
+EnvironmentFile=/home/ubuntu/PersonProject/deepseek-space/.env
+ExecStart=/usr/bin/env npm run daemon
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+KillSignal=SIGTERM
+
+# Optional hardening
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

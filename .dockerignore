@@ -1,0 +1,13 @@
+*
+!Dockerfile
+!package.json
+!package-lock.json
+!tsconfig.json
+!config.example.yaml
+!persona.example.yaml
+!cordis.patch.yml
+!src/
+!src/**
+!deploy/
+!deploy/bootstrap.mjs
+!deploy/run

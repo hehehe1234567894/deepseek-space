@@ -1,8 +1,16 @@
+import { randomUUID } from 'node:crypto'
 import type { BrowserManager } from '../browser/browser-manager.js'
 import { createLogger } from '../logger.js'
-import type { AppConfig, OutboundPayload, RoamFeedItem } from '../types.js'
+import type {
+  AppConfig,
+  HealthAlert,
+  InboundSocialEvent,
+  OutboundPayload,
+  RoamFeedItem,
+} from '../types.js'
 import { WbiKeyCache, signWbiParams } from './bilibili-wbi.js'
 import type {
+  InboundMessageHandler,
   PlatformMeta,
   PublishPostResult,
   RoamBrowseResult,
@@ -11,7 +19,7 @@ import type {
   SendMessageResult,
   SocialPlatformAdapter,
 } from './types.js'
-import { parseUmo } from './umo.js'
+import { formatUmo, parseUmo } from './umo.js'
 
 const logger = createLogger('bilibili-adapter')
 
@@ -31,6 +39,8 @@ export interface BilibiliAuthCookies {
 export interface BilibiliAdapterDeps {
   browserManager?: BrowserManager
   fetchFn?: typeof fetch
+  listenInbound?: boolean
+  onHealthAlert?: (alert: HealthAlert) => void
 }
 
 export function extractBvid(input: string): string | null {
@@ -54,6 +64,15 @@ export class BilibiliAdapter implements SocialPlatformAdapter {
 
   private readonly fetchFn: typeof fetch
   private readonly wbiCache: WbiKeyCache
+  private readonly listenInbound: boolean
+  private readonly devId = randomUUID().toUpperCase()
+  private onInbound?: InboundMessageHandler
+  private pollTimer: NodeJS.Timeout | null = null
+  private lastSeenSeqno: number | null = null
+  private stopped = true
+  private cachedBuvid: { value: string; fetchedAtMs: number } | null = null
+  private lastBuvidAttemptMs = 0
+  private lastAuthAlertMs = 0
 
   constructor(
     private readonly config: AppConfig,
@@ -61,6 +80,20 @@ export class BilibiliAdapter implements SocialPlatformAdapter {
   ) {
     this.fetchFn = deps.fetchFn ?? fetch
     this.wbiCache = new WbiKeyCache(this.fetchFn)
+    this.listenInbound = deps.listenInbound ?? false
+  }
+
+  private maybeEmitAuthAlert(code: number | undefined): void {
+    if (code !== -101) return
+    const now = Date.now()
+    if (now - this.lastAuthAlertMs < 60 * 60_000) return
+    this.lastAuthAlertMs = now
+    this.deps.onHealthAlert?.({
+      platform: 'bilibili',
+      code: 'bilibili_cookie_expired',
+      message: 'B站登录态已过期 (-101)，请运行 npm run login -- bilibili 重新扫码。',
+      at: new Date(now).toISOString(),
+    })
   }
 
   private async buildWbiUrl(
@@ -79,12 +112,72 @@ export class BilibiliAdapter implements SocialPlatformAdapter {
     return `${baseUrl}?${qs.toString()}`
   }
 
-  async start(): Promise<void> {
-    // Passive hybrid Web API + on-demand browser adapter
+  async start(onInbound?: InboundMessageHandler): Promise<void> {
+    this.onInbound = onInbound
+    this.stopped = false
+    const pollSeconds = this.config.platforms.bilibili.pollInboundSeconds ?? 60
+    const ownerUid = this.config.owner.channels.bilibiliUid.trim()
+    if (!this.listenInbound || pollSeconds <= 0 || !ownerUid) {
+      return
+    }
+
+    await this.pollInboundMessages({ baselineOnly: true }).catch(() => undefined)
+    if (this.stopped) return
+
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer)
+    }
+    this.pollTimer = setInterval(() => {
+      void this.pollInboundMessages().catch((err) => {
+        logger.warn('Bilibili inbound poll failed', err)
+      })
+    }, pollSeconds * 1_000)
+    this.pollTimer.unref?.()
   }
 
   async stop(): Promise<void> {
-    // Nothing persistent owned directly here; BrowserManager cleans up contexts
+    this.stopped = true
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer)
+      this.pollTimer = null
+    }
+  }
+
+  async ensureBuvidCookies(existingCookieHeader?: string): Promise<string | undefined> {
+    if (existingCookieHeader?.includes('buvid3=')) return existingCookieHeader
+
+    const appendSuffix = (suffix: string): string =>
+      existingCookieHeader ? `${existingCookieHeader}; ${suffix}` : suffix
+
+    const now = Date.now()
+    if (this.cachedBuvid && now - this.cachedBuvid.fetchedAtMs < 60 * 60_000) {
+      return appendSuffix(this.cachedBuvid.value)
+    }
+    if (now - this.lastBuvidAttemptMs < 5 * 60_000) {
+      return existingCookieHeader
+    }
+    this.lastBuvidAttemptMs = now
+
+    try {
+      const headers: Record<string, string> = { ...BILI_HEADERS }
+      if (existingCookieHeader) headers.cookie = existingCookieHeader
+      const res = await this.fetchFn('https://api.bilibili.com/x/frontend/finger/spi', {
+        headers,
+      })
+      if (!res.ok) return existingCookieHeader
+      const json = (await res.json()) as {
+        code?: number
+        data?: { b_3?: string; b_4?: string }
+      }
+      if (json.code !== 0 || !json.data?.b_3) return existingCookieHeader
+      const parts = [`buvid3=${json.data.b_3}`]
+      if (json.data.b_4) parts.push(`buvid4=${json.data.b_4}`)
+      const suffix = parts.join('; ')
+      this.cachedBuvid = { value: suffix, fetchedAtMs: now }
+      return appendSuffix(suffix)
+    } catch {
+      return existingCookieHeader
+    }
   }
 
   async resolveAuthCookies(): Promise<BilibiliAuthCookies | null> {
@@ -92,11 +185,12 @@ export class BilibiliAdapter implements SocialPlatformAdapter {
     if (cfg.sessdata && cfg.biliJct) {
       const parts = [`SESSDATA=${cfg.sessdata}`, `bili_jct=${cfg.biliJct}`]
       if (cfg.dedeUserId) parts.push(`DedeUserID=${cfg.dedeUserId}`)
+      const enriched = (await this.ensureBuvidCookies(parts.join('; '))) ?? parts.join('; ')
       return {
         sessdata: cfg.sessdata,
         biliJct: cfg.biliJct,
         dedeUserId: cfg.dedeUserId,
-        cookieHeader: parts.join('; '),
+        cookieHeader: enriched,
       }
     }
 
@@ -111,12 +205,96 @@ export class BilibiliAdapter implements SocialPlatformAdapter {
       const biliJct = map.get('bili_jct') ?? ''
       const dedeUserId = map.get('DedeUserID') ?? ''
       if (sessdata && biliJct) {
-        const cookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join('; ')
-        return { sessdata, biliJct, dedeUserId, cookieHeader }
+        const rawHeader = cookies.map((c) => `${c.name}=${c.value}`).join('; ')
+        const enriched = (await this.ensureBuvidCookies(rawHeader)) ?? rawHeader
+        return { sessdata, biliJct, dedeUserId, cookieHeader: enriched }
       }
     }
 
     return null
+  }
+
+  async pollInboundMessages(
+    opts?: { baselineOnly?: boolean },
+  ): Promise<InboundSocialEvent[]> {
+    const ownerUid = this.config.owner.channels.bilibiliUid.trim()
+    if (!ownerUid) return []
+
+    const auth = await this.resolveAuthCookies().catch(() => null)
+    if (!auth) return []
+
+    try {
+      const url = `https://api.vc.bilibili.com/svr_sync/v1/svr_sync/fetch_session_msgs?talker_id=${encodeURIComponent(ownerUid)}&session_type=1&size=10`
+      const res = await this.fetchFn(url, {
+        headers: {
+          ...BILI_HEADERS,
+          referer: 'https://message.bilibili.com/',
+          cookie: auth.cookieHeader,
+        },
+      })
+      if (!res.ok) return []
+
+      const json = (await res.json()) as {
+        code?: number
+        data?: { messages?: Array<Record<string, unknown>> }
+      }
+      if (json.code !== 0) {
+        this.maybeEmitAuthAlert(json.code)
+        return []
+      }
+
+      const messages = [...(json.data?.messages ?? [])].sort(
+        (a, b) => Number(a.msg_seqno ?? 0) - Number(b.msg_seqno ?? 0),
+      )
+      const maxSeqno = messages.reduce(
+        (max, m) => Math.max(max, Number(m.msg_seqno ?? 0)),
+        this.lastSeenSeqno ?? 0,
+      )
+
+      if (this.lastSeenSeqno === null || opts?.baselineOnly) {
+        this.lastSeenSeqno = maxSeqno
+        return []
+      }
+
+      const prevSeqno = this.lastSeenSeqno
+      this.lastSeenSeqno = maxSeqno
+
+      const incoming = messages.filter(
+        (m) => Number(m.msg_seqno ?? 0) > prevSeqno && String(m.sender_uid ?? '') === ownerUid,
+      )
+      const events: InboundSocialEvent[] = []
+      for (const msg of incoming) {
+        const parsed = parseBiliDmContent(msg.msg_type, msg.content)
+        if (!parsed.text && parsed.imageUrls.length === 0) continue
+
+        const event: InboundSocialEvent = {
+          platform: 'bilibili',
+          umo: formatUmo('bilibili', 'private', ownerUid),
+          senderId: ownerUid,
+          eventKind: 'message',
+          text: parsed.text || '[图片消息]',
+          ...(Number(msg.msg_type ?? 1) !== 1 ? { authoredText: '' } : {}),
+          imageUrls: parsed.imageUrls,
+          rawId:
+            msg.msg_key !== undefined
+              ? String(msg.msg_key)
+              : msg.msg_seqno !== undefined
+                ? String(msg.msg_seqno)
+                : undefined,
+          receivedAt:
+            typeof msg.timestamp === 'number'
+              ? new Date(msg.timestamp * 1000).toISOString()
+              : new Date().toISOString(),
+        }
+        events.push(event)
+        if (this.onInbound) {
+          await this.onInbound(event)
+        }
+      }
+      return events
+    } catch {
+      return []
+    }
   }
 
   private async biliGetJson(url: string, cookieHeader?: string): Promise<{ code: number; message?: string; data?: Record<string, unknown> }> {
@@ -150,6 +328,7 @@ export class BilibiliAdapter implements SocialPlatformAdapter {
           auth.cookieHeader,
         )
         if (json.code !== 0) {
+          this.maybeEmitAuthAlert(json.code)
           return {
             ok: false,
             platform: 'bilibili',
@@ -190,10 +369,11 @@ export class BilibiliAdapter implements SocialPlatformAdapter {
 
       const json = await this.biliGetJson(apiUrl, auth?.cookieHeader)
       if (json.code !== 0) {
+        this.maybeEmitAuthAlert(json.code)
         return {
           ok: false,
           platform: 'bilibili',
-          status: 'error',
+          status: json.code === -101 ? 'login_required' : 'error',
           items: [],
           error: `B站推荐接口返回 (${json.code}): ${json.message ?? ''}`,
         }
@@ -218,14 +398,15 @@ export class BilibiliAdapter implements SocialPlatformAdapter {
 
   async search(keyword: string, limit = 6): Promise<RoamBrowseResult> {
     const auth = await this.resolveAuthCookies().catch(() => null)
+    const cookieHeader = await this.ensureBuvidCookies(auth?.cookieHeader)
     const boundedLimit = Math.max(1, Math.min(20, limit))
     try {
       const url = await this.buildWbiUrl(
         'https://api.bilibili.com/x/web-interface/wbi/search/type',
         { search_type: 'video', keyword, page_size: boundedLimit },
-        auth?.cookieHeader,
+        cookieHeader,
       )
-      const json = await this.biliGetJson(url, auth?.cookieHeader)
+      const json = await this.biliGetJson(url, cookieHeader)
       if (json.code === 0 && Array.isArray(json.data?.result)) {
         const items: RoamFeedItem[] = (json.data.result as Array<Record<string, unknown>>)
           .slice(0, boundedLimit)
@@ -245,7 +426,9 @@ export class BilibiliAdapter implements SocialPlatformAdapter {
               },
             }
           })
-        return { ok: true, platform: 'bilibili', status: 'ok', items }
+        if (items.length > 0 || !this.deps.browserManager) {
+          return { ok: true, platform: 'bilibili', status: 'ok', items }
+        }
       }
 
       // Browser search fallback if Web API returns -412/-352 anti-bot code
@@ -342,10 +525,11 @@ export class BilibiliAdapter implements SocialPlatformAdapter {
     }
 
     const auth = await this.resolveAuthCookies().catch(() => null)
+    const cookieHeader = await this.ensureBuvidCookies(auth?.cookieHeader)
     try {
       const viewJson = await this.biliGetJson(
         `https://api.bilibili.com/x/web-interface/view?bvid=${bvid}`,
-        auth?.cookieHeader,
+        cookieHeader,
       )
       if (viewJson.code !== 0 || !viewJson.data) {
         return {
@@ -365,10 +549,12 @@ export class BilibiliAdapter implements SocialPlatformAdapter {
 
       const topComments: Array<{ author: string; text: string }> = []
       if (aid > 0) {
-        const replyJson = await this.biliGetJson(
-          `https://api.bilibili.com/x/v2/reply/main?type=1&oid=${aid}&mode=3&ps=5`,
-          auth?.cookieHeader,
-        ).catch(() => null)
+        const replyUrl = await this.buildWbiUrl(
+          'https://api.bilibili.com/x/v2/reply/wbi/main',
+          { type: 1, oid: aid, mode: 3, ps: 5 },
+          cookieHeader,
+        )
+        const replyJson = await this.biliGetJson(replyUrl, cookieHeader).catch(() => null)
         const replies = (replyJson?.data?.replies as Array<Record<string, unknown>> | undefined) ?? []
         for (const r of replies.slice(0, 5)) {
           const member = (r.member as Record<string, unknown> | undefined) ?? {}
@@ -384,7 +570,7 @@ export class BilibiliAdapter implements SocialPlatformAdapter {
 
       const transcript =
         aid > 0 && cid > 0
-          ? await this.fetchVideoSubtitle(bvid, cid, auth?.cookieHeader).catch(() => undefined)
+          ? await this.fetchVideoSubtitle(bvid, cid, cookieHeader).catch(() => undefined)
           : undefined
 
       return {
@@ -589,6 +775,7 @@ export class BilibiliAdapter implements SocialPlatformAdapter {
     })
     const json = (await res.json().catch(() => ({}))) as { code?: number; message?: string }
     if (!res.ok || json.code !== 0) {
+      this.maybeEmitAuthAlert(json.code)
       return {
         ok: false,
         platform: 'bilibili',
@@ -640,6 +827,7 @@ export class BilibiliAdapter implements SocialPlatformAdapter {
         data?: { dyn_id_str?: string; dyn_id?: number }
       }
       if (!res.ok || json.code !== 0) {
+        this.maybeEmitAuthAlert(json.code)
         return {
           ok: false,
           platform: 'bilibili',
@@ -686,7 +874,7 @@ export class BilibiliAdapter implements SocialPlatformAdapter {
       'msg[msg_status]': '0',
       'msg[content]': JSON.stringify({ content: payload.text }),
       'msg[timestamp]': String(Math.floor(Date.now() / 1000)),
-      'msg[dev_id]': 'A1B2C3D4-E5F6-4789-9012-ABCDEF123456',
+      'msg[dev_id]': this.devId,
       csrf: auth.biliJct,
       csrf_token: auth.biliJct,
     })
@@ -708,6 +896,7 @@ export class BilibiliAdapter implements SocialPlatformAdapter {
         data?: { msg_key?: string | number }
       }
       if (!res.ok || json.code !== 0) {
+        this.maybeEmitAuthAlert(json.code)
         return {
           ok: false,
           platform: 'bilibili',
@@ -741,6 +930,47 @@ export class BilibiliAdapter implements SocialPlatformAdapter {
       detail: auth ? `authenticated (uid=${auth.dedeUserId || 'unknown'})` : 'unauthenticated (read-only public API)',
     }
   }
+}
+
+function parseBiliDmContent(
+  rawType: unknown,
+  rawContent: unknown,
+): { text: string; imageUrls: string[] } {
+  const msgType = Number(rawType ?? 1)
+  let obj: Record<string, unknown> = {}
+  if (typeof rawContent === 'string') {
+    try {
+      obj = JSON.parse(rawContent) as Record<string, unknown>
+    } catch {
+      return { text: rawContent.trim(), imageUrls: [] }
+    }
+  } else if (rawContent && typeof rawContent === 'object') {
+    obj = rawContent as Record<string, unknown>
+  }
+
+  if (msgType === 2) {
+    const url = typeof obj.url === 'string' ? obj.url.trim() : ''
+    return {
+      text: '[图片消息]',
+      imageUrls: url ? [url] : [],
+    }
+  }
+
+  if (msgType === 7) {
+    const title = typeof obj.title === 'string' ? obj.title.trim() : ''
+    const url = typeof obj.url === 'string' ? obj.url.trim() : ''
+    const summary = [title, url].filter(Boolean).join(' ')
+    return {
+      text: summary ? `[B站分享] ${summary}` : '[B站分享]',
+      imageUrls: [],
+    }
+  }
+
+  const text =
+    (typeof obj.content === 'string' && obj.content.trim()) ||
+    (typeof obj.title === 'string' && obj.title.trim()) ||
+    ''
+  return { text, imageUrls: [] }
 }
 
 function mapBiliVideoItem(item: Record<string, unknown>): RoamFeedItem {

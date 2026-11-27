@@ -2,6 +2,8 @@ import type {
   DriveState,
   OwnerMessageTone,
   ProactiveState,
+  RelationshipStage,
+  RelationshipState,
   WakeupImpulse,
 } from '../types.js'
 import { getLocalHour } from './persona-engine.js'
@@ -183,5 +185,48 @@ export function applyImpulseCompletionEffect(
     lastTickAt: now.toISOString(),
     unansweredOutboundSince: prev.unansweredOutboundSince,
     consecutiveIdleWakes: producedRealWork ? 0 : Math.min(5, prev.consecutiveIdleWakes + 1),
+  }
+}
+
+export function stageForIntimacy(intimacy: number): RelationshipStage {
+  if (intimacy < 20) return 'stranger'
+  if (intimacy < 40) return 'acquaintance'
+  if (intimacy < 65) return 'familiar'
+  if (intimacy < 85) return 'close'
+  return 'deep'
+}
+
+export function evolveRelationship(
+  prev: RelationshipState,
+  tone: OwnerMessageTone,
+  now: Date = new Date(),
+): RelationshipState {
+  const prevMs = new Date(prev.updatedAt).getTime()
+  const elapsedMinutes = Number.isFinite(prevMs)
+    ? Math.max(0, (now.getTime() - prevMs) / 60_000)
+    : 30
+
+  let delta = 0
+  switch (tone) {
+    case 'warm':
+      delta = 2
+      break
+    case 'playful':
+    case 'stressed':
+      delta = 1
+      break
+    case 'perfunctory':
+      delta = -2
+      break
+    case 'casual':
+      delta = elapsedMinutes >= 30 ? 1 : 0
+      break
+  }
+
+  const intimacy = clamp(prev.intimacy + delta)
+  return {
+    stage: stageForIntimacy(intimacy),
+    intimacy,
+    updatedAt: now.toISOString(),
   }
 }

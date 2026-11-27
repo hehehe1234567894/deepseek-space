@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+umask 077
+
+script_path=$(readlink -f -- "$0")
+app_root=$(dirname -- "$(dirname -- "$script_path")")
+if [ -x "$app_root/runtime/bin/node" ]; then
+  PATH="$app_root/runtime/bin:$PATH"
+  export PATH
+  export DSH_SPACE_DEPLOYMENT=native
+  default_state="$app_root/../../state"
+else
+  default_state="${XDG_DATA_HOME:-$HOME/.local/share}/deepseek-space/state"
+fi
+
+mkdir -p -- "${DSH_SPACE_STATE_DIR:-$default_state}"
+state_dir=$(cd -- "${DSH_SPACE_STATE_DIR:-$default_state}" && pwd -P)
+export DSH_SPACE_WORKSPACE="${DSH_SPACE_WORKSPACE:-$state_dir/workspace}"
+export DSH_SPACE_CONFIG="${DSH_SPACE_CONFIG:-$state_dir/config.yaml}"
+
+node "$app_root/deploy/bootstrap.mjs" "$state_dir" "$DSH_SPACE_WORKSPACE"
+if [ "${1:-}" = "--init-only" ]; then exit 0; fi
+exec node "$app_root/dist/cli.js" "$@"

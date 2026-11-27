@@ -22,7 +22,7 @@ describe('inbound conversation delivery', () => {
     if (directory) fs.rmSync(directory, { recursive: true, force: true })
   })
 
-  async function setup() {
+  async function setup(owner = "10086") {
     directory = fs.mkdtempSync(path.join(os.tmpdir(), 'companion-inbound-'))
     const configPath = path.join(directory, 'config.yaml')
     const sqlitePath = path.join(directory, 'living.sqlite')
@@ -35,7 +35,7 @@ storage:
   browserProfilesDir: ./profiles
 owner:
   channels:
-    qq: "10086"
+    qq: "${owner}"
     bilibiliUid: "998877"
 platforms:
   qq:
@@ -48,6 +48,7 @@ platforms:
 proactive:
   enabled: false
 rhythm:
+  inboundDebounceMs: 0
   typingEnabled: false
   firstReplyMaxMs: 1000
   decisionTimeoutMs: 80
@@ -67,8 +68,10 @@ stickers:
     const classifier: Array<{ state: Record<string, unknown>; questions: Record<string, unknown> }> = []
     let response = '收到。'
     let generationMs = 0
-    let laya: 'considered' | 'invalid' | 'offline' | 'pending' = 'considered'
+    let laya: 'quick' | 'considered' | 'invalid' | 'offline' | 'pending' = 'considered'
     let failText: string | undefined
+    let disconnectText: string | undefined
+    let failGeneration = false
     vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
       if (url === 'http://laya.invalid/v1/systemone') {
         classifier.push(JSON.parse(String(init?.body)))
@@ -81,6 +84,7 @@ stickers:
       if (url === 'http://onebot.invalid/send_private_msg') {
         const payload = JSON.parse(String(init?.body))
         sent.push(payload)
+        if (payload.message === disconnectText) throw new Error('Connection lost after request')
         return Response.json(payload.message === failText ? { status: 'failed', retcode: 100 }
           : { status: 'ok', retcode: 0 })
       }
@@ -96,6 +100,7 @@ stickers:
         prompts.push({ id, text, data: JSON.parse(text.split('\n').at(-1)!) })
         await new Promise<void>((resolve) => setImmediate(resolve))
         now += generationMs
+        if (failGeneration) { failGeneration = false; throw new Error('Simulated model failure') }
         return { sessionId: id, finalResponse: response, finishReason: 'stop', events: [], notifications: [] }
       },
     })
@@ -106,22 +111,23 @@ stickers:
       resumeSession: async (id: string) => makeSession(id),
     } as unknown as DeepSeekHarness
     let receive: (raw: string) => Promise<void>
-    const start = QQAdapter.prototype.start
-    const spy = vi.spyOn(QQAdapter.prototype, 'start').mockImplementation(async function (this: QQAdapter, onInbound) {
-      receive = (raw) => this.handleOneBotFrame(raw)
-      await start.call(this, onInbound)
-    })
-    daemon = new CompanionDaemon({
-      configPath,
-      harnessFactory: () => harness,
-      now: () => now,
-      sleep: async (ms) => { sleeps.push(ms); now += ms },
-    })
-    try {
-      await daemon.start()
-    } finally {
-      spy.mockRestore()
+    async function startDaemon() {
+      const start = QQAdapter.prototype.start
+      const spy = vi.spyOn(QQAdapter.prototype, 'start').mockImplementation(async function (this: QQAdapter, onInbound) {
+        receive = (raw) => this.handleOneBotFrame(raw)
+        await start.call(this, onInbound)
+      })
+      daemon = new CompanionDaemon({
+        configPath, harnessFactory: () => harness, now: () => now,
+        sleep: async (ms) => { sleeps.push(ms); now += ms },
+      })
+      try {
+        await daemon.start()
+      } finally {
+        spy.mockRestore()
+      }
     }
+    await startDaemon()
 
     async function inbound(id: number, text: string, expectNew = true, quote?: string) {
       const count = prompts.length + Number(expectNew)
@@ -138,7 +144,14 @@ stickers:
       sqlitePath, inbound, prompts, sent, sleeps, classifier,
       setReply: (text: string, duration: number) => { response = text; generationMs = duration },
       setLaya: (mode: typeof laya) => { laya = mode },
-      setFailedText: (text: string) => { failText = text },
+      setFailedText: (text?: string) => { failText = text },
+      setDisconnectText: (text: string) => { disconnectText = text },
+      failNextGeneration: () => { failGeneration = true },
+      advance: (ms: number) => { now += ms },
+      raw: (id: number, message: unknown) => receive(JSON.stringify({
+        post_type: 'message', message_type: 'private', user_id: 10086, message_id: id, message,
+      })),
+      restart: async () => { await daemon?.stop(); await startDaemon() },
     }
   }
 
@@ -207,6 +220,82 @@ stickers:
     }
   })
 
+  it('rejects an unbound owner at the live entry point before writing any chat records', async () => {
+    const test = await setup('')
+    await test.inbound(1, '接着聊昨天在B站说的月港', false)
+    const store = new LivingStore(test.sqlitePath)
+    try {
+      expect(test.sent).toEqual([])
+      expect(store.listRecentMessages()).toEqual([])
+    } finally {
+      store.close()
+    }
+  })
+
+  it('keeps a negated request and a share card out of cross-platform intent', async () => {
+    const test = await setup()
+    const store = new LivingStore(test.sqlitePath)
+    try {
+      store.saveMemory({ umo: BILI, category: 'project', content: '月港：蓝色导出', tags: ['月港'] })
+      const denied = await test.inbound(1, '我不想接着聊昨天在B站说的月港')
+      expect(denied.data.memories).toEqual([])
+      expect(denied.data.continuedHistory).toEqual([])
+      await test.raw(2, [{ type: 'json', data: { data: JSON.stringify({ prompt: '接着聊昨天在B站说的月港' }) } }])
+      await test.inbound(2, '', false)
+      expect(test.prompts.at(-1)?.data).toMatchObject({
+        message: { text: '' },
+        references: [{ excerpt: '[分享卡片] 接着聊昨天在B站说的月港' }],
+        continuedHistory: [], memories: [],
+      })
+    } finally {
+      store.close()
+    }
+  })
+
+  it('retries failed generation and resumes unacknowledged work without repeating confirmed parts after restart', async () => {
+    const test = await setup()
+    test.failNextGeneration()
+    test.setReply('第一段。|||第二段。|||第三段。', 0)
+    test.setFailedText('第二段。')
+    await test.inbound(1, '发三段')
+    expect(test.sent).toEqual([])
+
+    test.advance(5500)
+    await test.inbound(1, '发三段', true)
+    expect(test.sent.map(({ message }) => message)).toEqual(['第一段。', '第二段。'])
+
+    test.setFailedText()
+    test.advance(5500)
+    await test.restart()
+    await vi.waitFor(() => expect(test.sent.map(({ message }) => message)).toEqual(['第一段。', '第二段。', '第二段。', '第三段。']))
+    expect(test.prompts).toHaveLength(2)
+    const store = new LivingStore(test.sqlitePath)
+    try {
+      const inbound = store.listConversationMessages(QQ, 10).find(({ direction }) => direction === 'inbound')
+      expect(store.replies.get(inbound!.id)).toMatchObject({ state: 'done', cursor: 3 })
+    } finally {
+      store.close()
+    }
+  })
+
+  it('records an uncertain platform outcome and does not replay it after restart', async () => {
+    const test = await setup()
+    test.setReply('第一段。|||第二段。|||第三段。', 0)
+    test.setDisconnectText('第二段。')
+    await test.inbound(1, '发三段')
+    test.advance(30_000)
+    await test.restart()
+    await test.inbound(1, '发三段', false)
+    expect(test.sent.map(({ message }) => message)).toEqual(['第一段。', '第二段。'])
+    const store = new LivingStore(test.sqlitePath)
+    try {
+      const inbound = store.listConversationMessages(QQ, 10).find(({ direction }) => direction === 'inbound')
+      expect(store.replies.get(inbound!.id)).toMatchObject({ state: 'unknown', cursor: 1 })
+    } finally {
+      store.close()
+    }
+  })
+
   it('uses bounded Laya pacing, subtracts generation time, and sends one approved sticker after the text', async () => {
     const test = await setup()
     const first = '首先，我们可以把会话和记忆分开保存，这样每轮只读取相关几条。'
@@ -237,6 +326,16 @@ stickers:
     const count = test.sent.length
     await test.inbound(2, '发个图试试', false)
     expect(test.sent).toHaveLength(count)
+  })
+
+  it('uses a quick Laya decision for an actual single-bubble reply', async () => {
+    const test = await setup()
+    test.setLaya('quick')
+    test.setReply('好呀。', 100)
+    await test.inbound(1, '试试一条')
+    expect(test.sleeps).toHaveLength(1)
+    expect(test.sleeps[0]).toBeGreaterThanOrEqual(400)
+    expect(test.sleeps[0]).toBeLessThanOrEqual(600)
   })
 
   it.each(['offline', 'invalid', 'pending'] as const)('falls back for %s Laya and never retries a partial delivery', async (mode) => {

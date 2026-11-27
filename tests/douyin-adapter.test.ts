@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { classifyPageChallenge, type BrowserManager } from '../src/browser/browser-manager.js'
 import {
   DouyinAdapter,
+  extractNewDouyinDmMessages,
   parseDouyinSearchCards,
   parseDouyinVideoSnapshot,
 } from '../src/platforms/douyin-adapter.js'
@@ -17,6 +18,10 @@ describe('DouyinAdapter & Challenge Detection', () => {
     expect(
       classifyPageChallenge('https://www.douyin.com/', '扫码登录后即可继续刷视频', 'douyin'),
     ).toMatchObject({ blocked: true, kind: 'login_required' })
+
+    expect(
+      classifyPageChallenge('https://www.douyin.com/', ' ', 'douyin', '验证码中间页'),
+    ).toMatchObject({ blocked: true, kind: 'challenge_detected' })
 
     expect(
       classifyPageChallenge('https://www.douyin.com/video/7400001', '今天天气真不错 #日常', 'douyin'),
@@ -67,5 +72,49 @@ describe('DouyinAdapter & Challenge Detection', () => {
     const res = await adapter.browseFeed({ limit: 2 })
     expect(res.ok).toBe(false)
     expect(res.status).toBe('challenge_detected')
+  })
+
+  it('extracts and deduplicates new owner Douyin DM messages and aborts checkDirectMessages on challenge', async () => {
+    const seen = new Set<string>()
+    const firstBatch = extractNewDouyinDmMessages(
+      [
+        { sender: 'owner', text: '这个探店看着好香' },
+        { sender: 'self', text: '周末去吃呀' },
+        { sender: 'owner', text: '走起' },
+      ],
+      seen,
+    )
+    expect(firstBatch).toEqual(['这个探店看着好香', '走起'])
+
+    const secondBatch = extractNewDouyinDmMessages(
+      [
+        { sender: 'owner', text: '这个探店看着好香' },
+        { sender: 'self', text: '周末去吃呀' },
+        { sender: 'owner', text: '走起' },
+        { sender: 'owner', text: '几点出门？' },
+      ],
+      seen,
+    )
+    expect(secondBatch).toEqual(['几点出门？'])
+
+    const cfg = createTestConfig(os.tmpdir())
+    const fakePage = {
+      goto: vi.fn(async () => undefined),
+      waitForTimeout: vi.fn(async () => undefined),
+    }
+    const fakeBrowserManager = {
+      withPage: vi.fn(async (_platform, fn) => fn(fakePage)),
+      detectChallenge: vi.fn(async () => ({
+        blocked: true,
+        kind: 'challenge_detected' as const,
+        reason: 'douyin 触发了安全验证',
+      })),
+      hasProfileData: () => true,
+    } as unknown as BrowserManager
+
+    const adapter = new DouyinAdapter(cfg, fakeBrowserManager)
+    const dmRes = await adapter.checkDirectMessages({ emitInbound: false })
+    expect(dmRes.ok).toBe(false)
+    expect(dmRes.status).toBe('challenge_detected')
   })
 })

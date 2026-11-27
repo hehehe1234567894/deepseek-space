@@ -4,6 +4,7 @@ import {
   applyImpulseCompletionEffect,
   applyOwnerMessageEffect,
   evolveDrives,
+  evolveRelationship,
 } from '../src/life/drive-engine.js'
 import type { DriveState } from '../src/types.js'
 
@@ -182,5 +183,54 @@ describe('DriveEngine & Laya/Jev DecisionEngine', () => {
     expect(backedOff.source).toBe('heuristic')
     expect(backedOff.shouldWakeLlm).toBe(false)
     expect(backedOff.impulse).toBe('rest')
+  })
+
+  it('evolves relationship intimacy and stage across owner message tones', () => {
+    const start = {
+      stage: 'familiar' as const,
+      intimacy: 63,
+      updatedAt: '2026-11-25T05:00:00.000Z',
+    }
+
+    const warmStep = evolveRelationship(start, 'warm', new Date('2026-11-25T05:05:00.000Z'))
+    expect(warmStep.intimacy).toBe(65)
+    expect(warmStep.stage).toBe('close')
+
+    const perfunctoryStep = evolveRelationship(
+      warmStep,
+      'perfunctory',
+      new Date('2026-11-25T05:10:00.000Z'),
+    )
+    expect(perfunctoryStep.intimacy).toBe(63)
+    expect(perfunctoryStep.stage).toBe('familiar')
+
+    const casualShort = evolveRelationship(
+      perfunctoryStep,
+      'casual',
+      new Date('2026-11-25T05:15:00.000Z'),
+    )
+    expect(casualShort.intimacy).toBe(63)
+
+    const casualLong = evolveRelationship(
+      perfunctoryStep,
+      'casual',
+      new Date('2026-11-25T06:00:00.000Z'),
+    )
+    expect(casualLong.intimacy).toBe(64)
+
+    const playfulStep = evolveRelationship(
+      casualLong,
+      'playful',
+      new Date('2026-11-25T06:05:00.000Z'),
+    )
+    expect(playfulStep.intimacy).toBe(65)
+    expect(playfulStep.stage).toBe('close')
+
+    const stressedStep = evolveRelationship(
+      playfulStep,
+      'stressed',
+      new Date('2026-11-25T06:10:00.000Z'),
+    )
+    expect(stressedStep.intimacy).toBe(66)
   })
 })

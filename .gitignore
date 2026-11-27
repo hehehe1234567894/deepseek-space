@@ -9,3 +9,4 @@ persona.yaml
 *.sqlite-wal
 *.sqlite-shm
 *.log
+.accounts/

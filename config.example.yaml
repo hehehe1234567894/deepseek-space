@@ -1,6 +1,6 @@
 dsh:
   provider: "deepseek-official"
-  model: "deepseek-v4-flash"
+  model: "deepseek-flash"
   dshHome: "./.dsh-home"
   permissionMode: "danger-full-access"
   onlyBoundSessions: false # true = 仅在绑定会话与守护进程会话激活伴侣人设/工具，普通 DSH 会话保持原样
@@ -25,6 +25,7 @@ owner:
     bilibiliUid: "${BILIBILI_OWNER_UID}"
     douyinName: "${DOUYIN_OWNER_NAME}"
     douyinUid: "${DOUYIN_OWNER_UID}"
+    wecomUserId: "${WECOM_OWNER_USER_ID}"
 
 platforms:
   qq:
@@ -33,9 +34,15 @@ platforms:
     onebotWsUrl: "${ONEBOT_WS_URL}"
     onebotHttpUrl: "${ONEBOT_HTTP_URL}"
     onebotAccessToken: "${ONEBOT_ACCESS_TOKEN}"
+    onebotReverseWsHost: "127.0.0.1" # 可选反向 WS 服务端，端口 > 0 时开启
+    onebotReverseWsPort: 0
+    onebotReverseWsPath: "/onebot/v11/ws"
     officialAppId: "${QQ_APP_ID}"
     officialClientSecret: "${QQ_CLIENT_SECRET}"
     officialApiBase: "https://api.sgroup.qq.com"
+    officialWebhookHost: "127.0.0.1" # 官方 v2 Webhook 回调监听（含 Ed25519 验签），端口 > 0 时开启
+    officialWebhookPort: 0
+    officialWebhookPath: "/qq/webhook"
     enableQzoneBrowser: true
 
   bilibili:
@@ -43,6 +50,7 @@ platforms:
     sessdata: "${BILIBILI_SESSDATA}"
     biliJct: "${BILIBILI_JCT}"
     dedeUserId: "${BILIBILI_DEDE_USER_ID}"
+    pollInboundSeconds: 60 # 轮询主人B站私信的间隔（秒），0=关闭
     defaultInterests:
       - "独立游戏"
       - "数码测评"
@@ -51,11 +59,24 @@ platforms:
 
   douyin:
     enabled: true
+    pollInboundMinutes: 0 # 可选轮询抖音私信间隔（分钟），默认 0 关闭（推荐用工具按需查看，降低风控）
     defaultInterests:
       - "美食探店"
       - "搞笑日常"
       - "小猫小狗"
       - "城市夜景"
+
+  wecom:
+    enabled: false # 官方企业微信通道（可在个人微信中直接收发，零封号风险）
+    corpId: "${WECOM_CORP_ID}"
+    agentId: "${WECOM_AGENT_ID}"
+    corpSecret: "${WECOM_CORP_SECRET}"
+    token: "${WECOM_TOKEN}"
+    encodingAesKey: "${WECOM_ENCODING_AES_KEY}"
+    webhookHost: "127.0.0.1"
+    webhookPort: 0 # 例如设为 3792 接收企业微信/微信插件加密回调
+    webhookPath: "/wecom/callback"
+    apiBase: "https://qyapi.weixin.qq.com"
 
 rhythm:
   mode: "natural" # "instant" | "natural" | "slow"
@@ -63,8 +84,9 @@ rhythm:
   typingEnabled: true
   interMessageMinSeconds: 0.7 # 分段间隔，允许 0–4 秒
   interMessageMaxSeconds: 2.5
-  firstReplyMaxMs: 2600 # 首段目标上限，包含排队和生成时间
+  firstReplyMaxMs: 2600 # 首段目标上限，包含消息聚合和生成时间
   decisionTimeoutMs: 400 # 节奏判断与生成并行，到期使用本地判断
+  inboundDebounceMs: 650 # 连发消息聚合防抖窗口（毫秒），避免连续短消息触发多轮重复回复
 
 stickers: {} # 可选，QQ OneBot 表情包。例：smile: "./assets/smile.gif"（相对配置文件）
 
@@ -90,6 +112,7 @@ outbox:
     maxPublicCommentsPerDay: 2
     maxPublicPostsPerDay: 2
     maxLikesPerDay: 15
+    maxDailyAutonomousWakes: 24 # 每日自主唤醒大模型硬上限（防异常死循环与 Token 失控）
 
 features:
   proactiveContact: true
@@ -97,3 +120,24 @@ features:
   ambientLifeEvents: true
   publicPosting: true
   publicCommenting: false # 公共评论默认关闭，防风控与“鱼灾”骚扰
+  memoryConsolidation: true # 安静时段每日自动整理记忆、衰减陈旧条目
+
+vision:
+  enabled: false # 收到图片/表情包时是否调用兼容 OpenAI Vision 的模型自动看图描述
+  baseUrl: "${VISION_BASE_URL}"
+  apiKey: "${VISION_API_KEY}"
+  model: "${VISION_MODEL}"
+  timeoutMs: 12000
+  maxImagesPerTurn: 3
+
+worldContext:
+  enabled: true # 使用免 Key 的 Open-Meteo 实时天气 + 农历/周末/节假日锚点
+  city: "杭州" # 留空则回退到 persona.identity.city
+  weatherCacheMinutes: 60
+  timeoutMs: 5000
+
+dashboard:
+  enabled: true # daemon 启动时顺带拉起本地状态与开关面板，也可单独执行 npm run dashboard
+  host: "127.0.0.1"
+  port: 3789
+  authToken: "${DASHBOARD_AUTH_TOKEN}" # 留空则仅建议监听本机 127.0.0.1；若开放局域网建议填写密钥

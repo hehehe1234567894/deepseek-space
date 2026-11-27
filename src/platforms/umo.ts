@@ -1,4 +1,4 @@
-import type { ChatType, OwnerChannelsConfig, PlatformId } from '../types.js'
+import type { ChatType, InboundSocialEvent, OwnerChannelsConfig, PlatformId } from '../types.js'
 
 export interface ParsedUmo {
   platform: PlatformId
@@ -18,7 +18,12 @@ export function parseUmo(umo: string): ParsedUmo {
   const platform = parts[0]
   const chatType = parts[1]
   const targetId = parts.slice(2).join(':')
-  if (platform !== 'qq' && platform !== 'bilibili' && platform !== 'douyin') {
+  if (
+    platform !== 'qq' &&
+    platform !== 'bilibili' &&
+    platform !== 'douyin' &&
+    platform !== 'wecom'
+  ) {
     throw new Error(`Unsupported platform in UMO: ${platform}`)
   }
   if (chatType !== 'private' && chatType !== 'feed' && chatType !== 'post') {
@@ -35,14 +40,23 @@ export function resolveOwnerUmo(
   channels: OwnerChannelsConfig,
 ): string | null {
   if (platform === 'qq') {
-    return channels.qq ? formatUmo('qq', 'private', channels.qq) : null
+    return channels.qq.trim() ? formatUmo('qq', 'private', channels.qq.trim()) : null
   }
   if (platform === 'bilibili') {
-    return channels.bilibiliUid ? formatUmo('bilibili', 'private', channels.bilibiliUid) : null
+    return channels.bilibiliUid.trim() ? formatUmo('bilibili', 'private', channels.bilibiliUid.trim()) : null
   }
   if (platform === 'douyin') {
-    const target = channels.douyinUid || channels.douyinName
+    const target = channels.douyinUid.trim() || channels.douyinName.trim()
     return target ? formatUmo('douyin', 'private', target) : null
   }
+  if (platform === 'wecom') {
+    const target = channels.wecomUserId?.trim()
+    return target ? formatUmo('wecom', 'private', target) : null
+  }
   return null
+}
+
+export function isOwnerInbound(event: InboundSocialEvent, channels: OwnerChannelsConfig): boolean {
+  return resolveOwnerUmo(event.platform, channels) === event.umo &&
+    event.umo === formatUmo(event.platform, 'private', event.senderId)
 }

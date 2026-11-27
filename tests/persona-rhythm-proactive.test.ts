@@ -71,9 +71,41 @@ describe('PersonaEngine, RhythmEngine & ProactiveScheduler', () => {
     expect(promptFamiliar).toContain('DOUYIN')
 
     store.setRelationshipState('close', 85)
+    store.saveMemory({
+      category: 'core',
+      content: '核心设定：主人最怕冷，冬天要提醒多穿衣服',
+      importance: 10,
+    })
+    store.saveMemory({
+      category: 'hobby',
+      content: '主人之前收藏了一家杭州武林夜市旁的芋泥甜品店',
+      importance: 3,
+      tags: ['美食'],
+    })
+    store.recordSocialMessage({
+      platform: 'qq',
+      umo: 'qq:private:10086',
+      direction: 'inbound',
+      senderId: '10086',
+      content: '好想找一家杭州武林夜市的芋泥甜品店吃宵夜',
+    })
+    store.setWorldContext({
+      city: '杭州',
+      weatherText: '小雨',
+      temperatureC: 14,
+      weekdayLabel: '周五',
+      isWeekend: false,
+      lunarDate: '农历十月十八',
+      summaryText: '周五（工作日） | 农历十月十八 | 杭州当前天气：小雨 14°C',
+      fetchedAt: '2026-11-25T06:00:00.000Z',
+    })
+
     const promptClose = engine.buildSystemPrompt(store, new Date('2026-11-25T06:00:00.000Z'))
     expect(promptClose).toContain('在筹备个人画册')
     expect(promptClose).toContain('偷偷写了一本生活日记')
+    expect(promptClose).not.toContain('杭州武林夜市旁的芋泥甜品店')
+    expect(promptClose).toContain('现实环境锚点：周五（工作日） | 农历十月十八 | 杭州当前天气：小雨 14°C')
+    expect(promptClose).not.toContain('当前当地时间')
   })
 
   it('chunks long replies into 1-3 chat bubbles while preserving URLs', () => {

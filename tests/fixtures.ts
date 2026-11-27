@@ -31,6 +31,7 @@ export function createTestConfig(tmpDir: string): AppConfig {
         bilibiliUid: '998877',
         douyinName: '小张同学',
         douyinUid: 'dy_9988',
+        wecomUserId: 'zhangsan',
       },
     },
     platforms: {
@@ -40,9 +41,15 @@ export function createTestConfig(tmpDir: string): AppConfig {
         onebotWsUrl: 'ws://127.0.0.1:3001',
         onebotHttpUrl: 'http://127.0.0.1:3000',
         onebotAccessToken: 'secret-token',
+        onebotReverseWsHost: '127.0.0.1',
+        onebotReverseWsPort: 0,
+        onebotReverseWsPath: '/onebot/v11/ws',
         officialAppId: '',
         officialClientSecret: '',
         officialApiBase: 'https://api.sgroup.qq.com',
+        officialWebhookHost: '127.0.0.1',
+        officialWebhookPort: 0,
+        officialWebhookPath: '/qq/webhook',
         enableQzoneBrowser: true,
       },
       bilibili: {
@@ -51,10 +58,24 @@ export function createTestConfig(tmpDir: string): AppConfig {
         biliJct: 'mock_jct',
         dedeUserId: '123456',
         defaultInterests: ['独立游戏', '音乐现场'],
+        pollInboundSeconds: 0,
       },
       douyin: {
         enabled: true,
         defaultInterests: ['美食探店', '小猫'],
+        pollInboundMinutes: 0,
+      },
+      wecom: {
+        enabled: false,
+        corpId: '',
+        agentId: '',
+        corpSecret: '',
+        token: '',
+        encodingAesKey: '',
+        webhookHost: '127.0.0.1',
+        webhookPort: 0,
+        webhookPath: '/wecom/callback',
+        apiBase: 'https://qyapi.weixin.qq.com',
       },
     },
     rhythm: {
@@ -63,6 +84,7 @@ export function createTestConfig(tmpDir: string): AppConfig {
       typingEnabled: true,
       interMessageMinSeconds: 2,
       interMessageMaxSeconds: 4,
+      inboundDebounceMs: 0,
     },
     proactive: {
       enabled: true,
@@ -86,6 +108,7 @@ export function createTestConfig(tmpDir: string): AppConfig {
         maxPublicCommentsPerDay: 2,
         maxPublicPostsPerDay: 2,
         maxLikesPerDay: 15,
+        maxDailyAutonomousWakes: 24,
       },
     },
     features: {
@@ -94,6 +117,27 @@ export function createTestConfig(tmpDir: string): AppConfig {
       ambientLifeEvents: true,
       publicPosting: true,
       publicCommenting: true,
+      memoryConsolidation: true,
+    },
+    vision: {
+      enabled: false,
+      baseUrl: '',
+      apiKey: '',
+      model: '',
+      timeoutMs: 5000,
+      maxImagesPerTurn: 3,
+    },
+    worldContext: {
+      enabled: false,
+      city: '杭州',
+      weatherCacheMinutes: 60,
+      timeoutMs: 3000,
+    },
+    dashboard: {
+      enabled: false,
+      host: '127.0.0.1',
+      port: 0,
+      authToken: '',
     },
   }
 }
@@ -141,6 +185,7 @@ export function createTestPersona(): PersonaConfig {
       qq: { role: '日常私聊', tone: '短句口语', suitableFor: '闲聊问候' },
       bilibili: { role: '兴趣交流', tone: '聊长视频和UP主', suitableFor: '推长视频和发动态' },
       douyin: { role: '轻松分享', tone: '一句话吐槽', suitableFor: '发搞笑短视频' },
+      wecom: { role: '微信直达提醒', tone: '温暖简洁', suitableFor: '微信聊天与重要约定提醒' },
     },
   }
 }

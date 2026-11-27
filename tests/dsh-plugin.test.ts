@@ -102,13 +102,57 @@ describe('DeepSeek Harness living-companion plugin', () => {
           mood: '超级开心',
           energy: 90,
           activity: '刚逛完B站',
-          experienceTitle: '看到好玩的视频',
-          experienceSummary: '是一个讲小猫的日常',
+          experienceTitle: '计划去楼下买咖啡',
+          experienceSummary: '顺便晒晒太阳',
+          experienceStatus: 'planned',
         },
         {} as never,
-      )) as { ok: boolean; moodState: { mood: string } }
+      )) as {
+        ok: boolean
+        moodState: { mood: string }
+        relationshipState?: { stage: string; intimacy: number }
+        lifeEvent?: { id: string; status: string }
+      }
       expect(lifeOut.ok).toBe(true)
       expect(lifeOut.moodState.mood).toBe('超级开心')
+      expect(lifeOut.relationshipState?.stage).toBe('familiar')
+      expect(lifeOut.lifeEvent?.status).toBe('planned')
+      const createdEventId = lifeOut.lifeEvent!.id
+
+      // Transition existing planned event to done using eventId + markSharedEventIds (no duplicate row)
+      const transitioned = (await lifeTool.execute(
+        {
+          eventId: createdEventId,
+          experienceStatus: 'done',
+          experienceReason: '买完冰美式回来了',
+          markSharedEventIds: [createdEventId],
+        },
+        {} as never,
+      )) as {
+        ok: boolean
+        lifeEvent?: { id: string; status: string; reason?: string; sharedWithOwner: boolean }
+      }
+      expect(transitioned.ok).toBe(true)
+      expect(transitioned.lifeEvent).toMatchObject({
+        id: createdEventId,
+        status: 'done',
+        reason: '买完冰美式回来了',
+        sharedWithOwner: true,
+      })
+
+      const updatedPrompt =
+        typeof registeredSections[0]?.text === 'function'
+          ? registeredSections[0].text()
+          : registeredSections[0]?.text
+      expect(updatedPrompt).toContain(`[已做] 计划去楼下买咖啡`)
+      expect(updatedPrompt).toContain(`(id=${createdEventId})`)
+      expect(updatedPrompt).not.toContain('还没跟主人分享的新鲜事')
+
+      const douyinTool = registeredTools.find((t) => t.name === 'douyin_roam')!
+      const douyinActionSchema = (
+        douyinTool.parameters as { properties?: { action?: { enum?: string[] } } }
+      ).properties?.action
+      expect(douyinActionSchema?.enum).toContain('check_dm')
 
       const memTool = registeredTools.find((t) => t.name === 'memory_manage')!
       const memSaveOut = (await memTool.execute(
@@ -250,6 +294,24 @@ describe('DeepSeek Harness living-companion plugin', () => {
       store.setConversationScope('incoming-bili', { ...biliScope, continuedUmos: [qqScope.umo] })
       expect(await memory.execute({ action: 'search', query: '月港' }, bili as never))
         .toMatchObject({ ok: true, memories: [{ content: '月港的交付日是周五' }] })
+      const old = store.saveMemory({ category: 'preference', content: '咖啡只喝冰的', umo: qqScope.umo })
+      const inbound = store.recordSocialMessage({
+        platform: 'qq', umo: qqScope.umo, direction: 'inbound', senderId: '10086', content: '我现在只喝热咖啡',
+      })
+      await expect(memory.execute({ action: 'replace', memoryId: old.id, content: '咖啡只喝热的' }, qq as never))
+        .resolves.toMatchObject({ ok: false })
+      store.setConversationScope('incoming-qq', { ...qqScope, inboundId: inbound.id, memoryRevisionAllowed: true })
+      store.setConversationScope('incoming-bili', { ...biliScope, inboundId: inbound.id, memoryRevisionAllowed: true })
+      await expect(memory.execute({ action: 'forget', memoryId: old.id }, bili as never))
+        .resolves.toMatchObject({ ok: false })
+      await expect(memory.execute({ action: 'replace', memoryId: old.id, content: '咖啡只喝热的' }, qq as never))
+        .resolves.toMatchObject({ ok: true, memory: { sourceMessageId: inbound.id, confirmedAt: expect.any(String) } })
+      const found = store.searchMemories('咖啡', 4, qqScope)
+      expect(found.map(({ content }) => content)).toEqual(['咖啡只喝热的'])
+      expect(store.saveMemory({ category: 'preference', content: '咖啡只喝冰的', umo: qqScope.umo }).retiredAt).toBeTruthy()
+      await expect(memory.execute({ action: 'forget', memoryId: found[0]!.id }, qq as never))
+        .resolves.toMatchObject({ ok: true, memory: { retiredAt: expect.any(String) } })
+      expect(store.searchMemories('咖啡', 4, qqScope)).toEqual([])
       store.setConversationScope('incoming-qq', null)
       expect(renderSec(qq)).toBe('')
     } finally {

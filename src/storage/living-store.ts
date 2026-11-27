@@ -2,9 +2,11 @@ import fs from 'node:fs'
 import path from 'node:path'
 import Database from 'better-sqlite3'
 import type { ReplyPace } from '../life/rhythm-engine.js'
+import { ReplyJobs } from './reply-jobs.js'
 import { compileMemoryQuery, MIN_MEMORY_RELEVANCE } from './memory-search.js'
 import type {
   ContextOverlay,
+  DecisionLogRecord,
   DriveState,
   InboundSocialEvent,
   LifeEventRecord,
@@ -18,7 +20,9 @@ import type {
   RelationshipStage,
   RelationshipState,
   RoamHistoryRecord,
+  RuntimeOverrides,
   SocialMessageRecord,
+  WorldContextSnapshot,
 } from '../types.js'
 
 export interface NewMemoryInput {
@@ -27,6 +31,7 @@ export interface NewMemoryInput {
   importance?: number
   tags?: string[]
   umo?: string
+  sourceMessageId?: number
 }
 
 export interface ConversationScope {
@@ -35,6 +40,9 @@ export interface ConversationScope {
   inboundId?: number
   arrivedAt?: number
   pace?: ReplyPace
+  consolidation?: boolean
+  memoryRevisionAllowed?: boolean
+  outboundPlatforms?: PlatformId[]
 }
 
 export interface ConversationContinuation {
@@ -87,6 +95,7 @@ export interface NewPromiseInput {
 
 export class LivingStore {
   private readonly db: Database.Database
+  readonly replies: ReplyJobs
 
   constructor(sqlitePath: string) {
     if (sqlitePath !== ':memory:') {
@@ -95,6 +104,7 @@ export class LivingStore {
     this.db = new Database(sqlitePath)
     this.db.pragma('journal_mode = WAL')
     this.migrate()
+    this.replies = new ReplyJobs(this.db)
   }
 
   private migrate(): void {
@@ -160,7 +170,20 @@ export class LivingStore {
         preferred_platform TEXT NOT NULL,
         status TEXT NOT NULL,
         created_at TEXT NOT NULL,
-        fulfilled_at TEXT
+        fulfilled_at TEXT,
+        claimed_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS decision_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind TEXT NOT NULL,
+        source TEXT NOT NULL,
+        should_wake INTEGER NOT NULL,
+        impulse TEXT NOT NULL,
+        tone TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        drives_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS kv_state (
@@ -174,13 +197,19 @@ export class LivingStore {
       CREATE INDEX IF NOT EXISTS idx_messages_created ON social_messages(created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_messages_umo ON social_messages(umo, id DESC);
       CREATE INDEX IF NOT EXISTS idx_promises_status_due ON promises(status, due_at ASC);
+      CREATE INDEX IF NOT EXISTS idx_decision_logs_created ON decision_logs(created_at DESC);
     `)
 
     // Safe column migrations for pre-existing SQLite databases
     for (const stmt of [
       "ALTER TABLE life_events ADD COLUMN status TEXT NOT NULL DEFAULT 'done'",
       "ALTER TABLE life_events ADD COLUMN reason TEXT NOT NULL DEFAULT ''",
+      'ALTER TABLE promises ADD COLUMN claimed_at TEXT',
       'ALTER TABLE memories ADD COLUMN umo TEXT',
+      'ALTER TABLE memories ADD COLUMN source_message_id INTEGER',
+      'ALTER TABLE memories ADD COLUMN confirmed_at TEXT',
+      'ALTER TABLE memories ADD COLUMN retired_at TEXT',
+      'ALTER TABLE memories ADD COLUMN replaced_by INTEGER',
     ]) {
       try {
         this.db.exec(stmt)
@@ -197,54 +226,77 @@ export class LivingStore {
   // ── Memories ───────────────────────────────────────────────────────────────
 
   saveMemory(input: NewMemoryInput): MemoryRecord {
+    return this.writeMemory(input, false)
+  }
+
+  private writeMemory(input: NewMemoryInput, restore: boolean): MemoryRecord {
     const now = new Date().toISOString()
     const importance = Math.max(1, Math.min(10, Math.round(input.importance ?? 5)))
     const tags = input.tags ?? []
 
-    const existing = this.db
-      .prepare('SELECT id, importance, tags_json, created_at FROM memories WHERE category = ? AND content = ? AND umo IS ? LIMIT 1')
-      .get(input.category, input.content, input.umo ?? null) as
-      | { id: number; importance: number; tags_json: string; created_at: string }
-      | undefined
+    const existing = this.db.prepare(
+      `SELECT * FROM memories WHERE category = ? AND content = ? AND umo IS ?
+       ORDER BY retired_at IS NULL DESC, id DESC LIMIT 1`,
+    ).get(input.category, input.content, input.umo ?? null) as Record<string, unknown> | undefined
 
-    if (existing) {
-      const mergedTags = Array.from(new Set([...(JSON.parse(existing.tags_json) as string[]), ...tags]))
-      const nextImportance = Math.max(existing.importance, importance)
-      this.db
-        .prepare('UPDATE memories SET importance = ?, tags_json = ?, updated_at = ? WHERE id = ?')
-        .run(nextImportance, JSON.stringify(mergedTags), now, existing.id)
-      return {
-        id: existing.id,
-        category: input.category,
-        content: input.content,
-        importance: nextImportance,
-        tags: mergedTags,
-        createdAt: existing.created_at,
-        updatedAt: now,
-      }
+    if (existing && existing.retired_at == null) {
+      const old = mapMemoryRow(existing)
+      const mergedTags = Array.from(new Set([...old.tags, ...tags]))
+      this.db.prepare(`UPDATE memories SET importance = ?, tags_json = ?, updated_at = ?,
+           confirmed_at = COALESCE(?, confirmed_at), source_message_id = COALESCE(?, source_message_id) WHERE id = ?`)
+        .run(Math.max(old.importance, importance), JSON.stringify(mergedTags), now, restore && input.sourceMessageId ? now : null,
+          input.sourceMessageId ?? null, old.id)
+      return this.readMemory(old.id)!
+    }
+    if (!restore) {
+      if (existing) return mapMemoryRow(existing)
+      const retired = this.db.prepare(`SELECT * FROM memories WHERE category = ? AND content = ?
+         AND umo IS NULL AND retired_at IS NOT NULL ORDER BY id DESC LIMIT 1`).get(input.category, input.content)
+      if (retired) return mapMemoryRow(retired as Record<string, unknown>)
     }
 
-    const res = this.db
-      .prepare(
-        'INSERT INTO memories (category, content, importance, tags_json, created_at, updated_at, umo) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      )
-      .run(input.category, input.content, importance, JSON.stringify(tags), now, now, input.umo ?? null)
+    const res = this.db.prepare(`INSERT INTO memories
+      (category, content, importance, tags_json, created_at, updated_at, umo, source_message_id, confirmed_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(input.category, input.content, importance, JSON.stringify(tags), now, now, input.umo ?? null,
+        input.sourceMessageId ?? null, restore && input.sourceMessageId ? now : null)
+    return this.readMemory(Number(res.lastInsertRowid))!
+  }
 
-    return {
-      id: Number(res.lastInsertRowid),
-      category: input.category,
-      content: input.content,
-      importance,
-      tags,
-      createdAt: now,
-      updatedAt: now,
-    }
+  private readMemory(id: number): MemoryRecord | null {
+    const row = this.db.prepare('SELECT * FROM memories WHERE id = ?').get(id)
+    return row ? mapMemoryRow(row as Record<string, unknown>) : null
+  }
+
+  reviseMemory(
+    id: number,
+    scope: ConversationScope,
+    content?: string,
+  ): MemoryRecord | null {
+    if (!scope.inboundId || !scope.memoryRevisionAllowed) return null
+    return this.db.transaction(() => {
+      const row = this.db.prepare('SELECT * FROM memories WHERE id = ? AND (umo IS NULL OR umo = ?)')
+        .get(id, scope.umo) as Record<string, unknown> | undefined
+      if (!row || row.retired_at) return null
+      const current = mapMemoryRow(row)
+      if (content?.trim() === current.content) return null
+      const now = new Date().toISOString()
+      const replacement = content
+        ? this.writeMemory({
+            category: current.category, content: content.trim(), importance: current.importance,
+            tags: current.tags, umo: row.umo === null ? undefined : scope.umo, sourceMessageId: scope.inboundId,
+          }, true)
+        : null
+      this.db.prepare('UPDATE memories SET retired_at = ?, updated_at = ?, replaced_by = ? WHERE id = ?')
+        .run(now, now, replacement?.id ?? null, id)
+      return replacement ?? this.readMemory(id)
+    })()
   }
 
   listMemories(limit = 20): MemoryRecord[] {
-    const rows = this.db
-      .prepare('SELECT * FROM memories ORDER BY importance DESC, updated_at DESC LIMIT ?')
-      .all(Math.max(1, limit)) as Array<Record<string, unknown>>
+    const rows = this.db.prepare(
+      'SELECT * FROM memories WHERE retired_at IS NULL ORDER BY importance DESC, updated_at DESC LIMIT ?',
+    ).all(Math.max(1, limit)) as Array<Record<string, unknown>>
     return rows.map(mapMemoryRow)
   }
 
@@ -253,9 +305,9 @@ export class LivingStore {
     if (!trimmed) return scope ? [] : this.listMemories(limit)
     const bounded = Math.max(1, limit)
     const scopes = scope ? [scope.umo, ...(scope.continuedUmos ?? [])] : []
-    const where = scope ? `WHERE umo IS NULL OR umo IN (${scopes.map(() => '?').join(', ')})` : ''
-    const candidates = this.db
-      .prepare(`SELECT * FROM memories ${where} ORDER BY importance DESC, updated_at DESC${scope ? '' : ' LIMIT 500'}`)
+    const where = scope ? `AND (umo IS NULL OR umo IN (${scopes.map(() => '?').join(', ')}))` : ''
+    const candidates = this.db.prepare(`SELECT * FROM memories WHERE retired_at IS NULL ${where}
+        ORDER BY confirmed_at DESC, importance DESC, updated_at DESC, id DESC${scope ? '' : ' LIMIT 500'}`)
       .iterate(...scopes) as Iterable<Record<string, unknown>>
 
     const score = compileMemoryQuery(trimmed)
@@ -269,6 +321,23 @@ export class LivingStore {
 
     scored.sort((a, b) => b.rank - a.rank)
     return scored.slice(0, bounded).map((entry) => entry.record)
+  }
+
+  decayOldMemories(
+    now: Date = new Date(),
+    opts?: { staleDays?: number; minImportance?: number },
+  ): number {
+    const staleDays = Math.max(1, opts?.staleDays ?? 14)
+    const minImportance = Math.max(1, opts?.minImportance ?? 2)
+    const cutoffIso = new Date(now.getTime() - staleDays * 86_400_000).toISOString()
+    const res = this.db
+      .prepare(
+        `UPDATE memories
+         SET importance = MAX(?, importance - 1), updated_at = ?
+         WHERE retired_at IS NULL AND updated_at < ? AND importance > ? AND importance < 8`,
+      )
+      .run(minImportance, now.toISOString(), cutoffIso, minImportance)
+    return res.changes
   }
 
   // ── Life Events ────────────────────────────────────────────────────────────
@@ -332,6 +401,87 @@ export class LivingStore {
 
   markLifeEventShared(id: string): void {
     this.db.prepare('UPDATE life_events SET shared_with_owner = 1 WHERE id = ?').run(id)
+  }
+
+  listLifeEventsSince(sinceIso: string, limit = 20): LifeEventRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM (
+           SELECT * FROM life_events WHERE created_at >= ? ORDER BY created_at DESC LIMIT ?
+         ) ORDER BY created_at ASC`,
+      )
+      .all(sinceIso, Math.max(1, limit)) as Array<Record<string, unknown>>
+    return rows.map(mapLifeEventRow)
+  }
+
+  updateLifeEventStatus(
+    id: string,
+    status: LifeEventStatus,
+    opts?: {
+      reason?: string
+      summary?: string
+      moodImpact?: string
+      sharedWithOwner?: boolean
+    },
+  ): LifeEventRecord | null {
+    const existing = this.db
+      .prepare('SELECT * FROM life_events WHERE id = ? LIMIT 1')
+      .get(id) as Record<string, unknown> | undefined
+    if (!existing) return null
+
+    const nextReason = opts?.reason !== undefined ? opts.reason : String(existing.reason ?? '')
+    const nextSummary = opts?.summary !== undefined ? opts.summary : String(existing.summary ?? '')
+    const nextMoodImpact =
+      opts?.moodImpact !== undefined ? opts.moodImpact : String(existing.mood_impact ?? 'neutral')
+    const nextShared =
+      opts?.sharedWithOwner !== undefined
+        ? opts.sharedWithOwner
+          ? 1
+          : 0
+        : Number(existing.shared_with_owner ?? 0)
+
+    this.db
+      .prepare(
+        `UPDATE life_events
+         SET status = ?, reason = ?, summary = ?, mood_impact = ?, shared_with_owner = ?
+         WHERE id = ?`,
+      )
+      .run(status, nextReason, nextSummary, nextMoodImpact, nextShared, id)
+
+    const updated = this.db
+      .prepare('SELECT * FROM life_events WHERE id = ? LIMIT 1')
+      .get(id) as Record<string, unknown>
+    return mapLifeEventRow(updated)
+  }
+
+  markLifeEventsSharedByText(text: string): number {
+    if (!text || text.startsWith('[OBSERVE]')) return 0
+    const normalizedText = normalizeMatchText(text)
+    if (!normalizedText) return 0
+
+    const unshared = this.db
+      .prepare(
+        'SELECT id, title, summary FROM life_events WHERE shared_with_owner = 0 ORDER BY created_at DESC LIMIT 30',
+      )
+      .all() as Array<{ id: string; title: string; summary: string }>
+
+    const update = this.db.prepare('UPDATE life_events SET shared_with_owner = 1 WHERE id = ?')
+    let updatedCount = 0
+    for (const row of unshared) {
+      if (row.title.startsWith('[OBSERVE]')) continue
+      const normalizedTitle = normalizeMatchText(row.title)
+      const directMatch =
+        (row.title.length >= 4 && text.includes(row.title)) ||
+        (normalizedTitle.length >= 4 && normalizedText.includes(normalizedTitle))
+      const bigramMatch =
+        !directMatch && hasSufficientBigramOverlap(normalizedTitle, normalizedText)
+
+      if (directMatch || bigramMatch) {
+        update.run(row.id)
+        updatedCount++
+      }
+    }
+    return updatedCount
   }
 
   // ── Roam History ───────────────────────────────────────────────────────────
@@ -421,7 +571,11 @@ export class LivingStore {
 
   // ── Social Messages ────────────────────────────────────────────────────────
 
-  recordInboundBatch(events: InboundSocialEvent[], combine: (events: InboundSocialEvent[]) => InboundSocialEvent) {
+  recordInboundBatch(
+    events: InboundSocialEvent[],
+    combine: (events: InboundSocialEvent[]) => InboundSocialEvent,
+    timing?: { arrivedAt: number; queuedAt: number },
+  ) {
     const claim = this.db.prepare('INSERT OR IGNORE INTO inbound_receipts (umo, raw_id) VALUES (?, ?)')
     return this.db.transaction(() => {
       const fresh = events.filter((event) => !event.rawId || claim.run(event.umo, event.rawId).changes > 0)
@@ -430,10 +584,29 @@ export class LivingStore {
       const message = this.recordSocialMessage({
         ...event,
         direction: 'inbound',
-        content: event.text,
+        content: event.authoredText ?? event.text,
         media: event.imageUrls,
       })
+      if (timing) this.replies.add(message.id, event, timing.arrivedAt, timing.queuedAt)
       return { event, message }
+    })()
+  }
+
+  recordReplyPart(id: number, cursor: number, now: number, input: NewSocialMessageInput): boolean {
+    return this.db.transaction(() => {
+      if (!this.replies.confirmPart(id, cursor, now)) return false
+      this.recordSocialMessage(input)
+      this.recordContact(input.platform, new Date(now))
+      return true
+    })()
+  }
+
+  recordObservedReply(id: number, now: number, input: NewSocialMessageInput): boolean {
+    return this.db.transaction(() => {
+      if (!this.replies.finish(id, 'ready', now, 'observed')) return false
+      this.recordSocialMessage(input)
+      this.recordContact(input.platform, new Date(now))
+      return true
     })()
   }
 
@@ -471,6 +644,7 @@ export class LivingStore {
 
     if (input.direction === 'outbound') {
       this.markRoamItemsSharedByText(input.content)
+      this.markLifeEventsSharedByText(input.content)
     }
 
     return {
@@ -493,6 +667,17 @@ export class LivingStore {
       ? this.db.prepare(sql).all(platform, Math.max(1, limit))
       : this.db.prepare(sql).all(Math.max(1, limit))) as Array<Record<string, unknown>>
     return rows.map(mapMessageRow).reverse()
+  }
+
+  listMessagesSince(sinceIso: string, limit = 40): SocialMessageRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM (
+           SELECT * FROM social_messages WHERE created_at >= ? ORDER BY id DESC LIMIT ?
+         ) ORDER BY id ASC`,
+      )
+      .all(sinceIso, Math.max(1, limit)) as Array<Record<string, unknown>>
+    return rows.map(mapMessageRow)
   }
 
   // ── Promises ───────────────────────────────────────────────────────────────
@@ -534,6 +719,33 @@ export class LivingStore {
       .prepare("SELECT * FROM promises WHERE status = 'pending' AND due_at <= ? ORDER BY due_at ASC")
       .all(nowIso) as Array<Record<string, unknown>>
     return rows.map(mapPromiseRow)
+  }
+
+  claimDuePromises(
+    nowIso: string = new Date().toISOString(),
+    leaseMinutes = 10,
+  ): PromiseRecord[] {
+    const nowMs = new Date(nowIso).getTime()
+    const baseMs = Number.isFinite(nowMs) ? nowMs : Date.now()
+    const leaseCutoffIso = new Date(baseMs - Math.max(1, leaseMinutes) * 60_000).toISOString()
+
+    const tx = this.db.transaction(() => {
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM promises
+           WHERE status = 'pending' AND due_at <= ?
+             AND (claimed_at IS NULL OR claimed_at <= ?)
+           ORDER BY due_at ASC`,
+        )
+        .all(nowIso, leaseCutoffIso) as Array<Record<string, unknown>>
+      if (rows.length === 0) return []
+      const markClaimed = this.db.prepare('UPDATE promises SET claimed_at = ? WHERE id = ?')
+      for (const row of rows) {
+        markClaimed.run(nowIso, String(row.id))
+      }
+      return rows.map(mapPromiseRow)
+    })
+    return tx()
   }
 
   fulfillPromise(id: string): boolean {
@@ -739,6 +951,145 @@ export class LivingStore {
   setContextOverlay(overlay: ContextOverlay | null): void {
     this.setJson('context_overlay', overlay)
   }
+
+  // ── Decision Logs, Consolidation, Runtime Overrides & World Context ────────
+
+  recordDecisionLog(
+    input: Omit<DecisionLogRecord, 'id' | 'createdAt'> & { createdAt?: string },
+  ): DecisionLogRecord {
+    const createdAt = input.createdAt ?? new Date().toISOString()
+    const res = this.db
+      .prepare(
+        `INSERT INTO decision_logs
+         (kind, source, should_wake, impulse, tone, summary, drives_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.kind,
+        input.source,
+        input.shouldWake ? 1 : 0,
+        input.impulse,
+        input.tone,
+        input.summary,
+        JSON.stringify(input.drives ?? {}),
+        createdAt,
+      )
+    return {
+      id: Number(res.lastInsertRowid),
+      kind: input.kind,
+      source: input.source,
+      shouldWake: input.shouldWake,
+      impulse: input.impulse,
+      tone: input.tone,
+      summary: input.summary,
+      drives: input.drives ?? {},
+      createdAt,
+    }
+  }
+
+  listDecisionLogs(limit = 30, kind?: DecisionLogRecord['kind']): DecisionLogRecord[] {
+    const bounded = Math.max(1, limit)
+    const rows = (
+      kind
+        ? this.db
+            .prepare('SELECT * FROM decision_logs WHERE kind = ? ORDER BY id DESC LIMIT ?')
+            .all(kind, bounded)
+        : this.db.prepare('SELECT * FROM decision_logs ORDER BY id DESC LIMIT ?').all(bounded)
+    ) as Array<Record<string, unknown>>
+    return rows.map(mapDecisionLogRow)
+  }
+
+  countTodayAutonomousWakes(timezoneOffset = 8, now: Date = new Date()): number {
+    const offsetMs = timezoneOffset * 3_600_000
+    const shifted = new Date(now.getTime() + offsetMs)
+    const localMidnightShiftedMs = Date.UTC(
+      shifted.getUTCFullYear(),
+      shifted.getUTCMonth(),
+      shifted.getUTCDate(),
+      0,
+      0,
+      0,
+      0,
+    )
+    const localMidnightUtcIso = new Date(localMidnightShiftedMs - offsetMs).toISOString()
+    const row = this.db
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM decision_logs WHERE kind = 'wakeup' AND should_wake = 1 AND impulse != 'fulfill_promise' AND created_at >= ?",
+      )
+      .get(localMidnightUtcIso) as { cnt?: number } | undefined
+    return Number(row?.cnt ?? 0)
+  }
+
+  getLastConsolidationDate(): string | null {
+    const data = this.getJson<{ ymd: string | null }>('last_memory_consolidation_date', {
+      ymd: null,
+    })
+    return data.ymd
+  }
+
+  setLastConsolidationDate(ymd: string): void {
+    this.setJson('last_memory_consolidation_date', { ymd })
+  }
+
+  getRuntimeOverrides(): RuntimeOverrides {
+    return this.getJson<RuntimeOverrides>('runtime_overrides', {})
+  }
+
+  setRuntimeOverrides(patch: RuntimeOverrides): RuntimeOverrides {
+    const prev = this.getRuntimeOverrides()
+    const mergedFeatures =
+      patch.features || prev.features
+        ? {
+            ...(prev.features ?? {}),
+            ...(patch.features ?? {}),
+          }
+        : undefined
+    const next: RuntimeOverrides = {
+      ...prev,
+      ...patch,
+      ...(mergedFeatures ? { features: mergedFeatures } : {}),
+      updatedAt: new Date().toISOString(),
+    }
+    this.setJson('runtime_overrides', next)
+    return next
+  }
+
+  getWorldContext(): WorldContextSnapshot | null {
+    return this.getJson<WorldContextSnapshot | null>('world_context', null)
+  }
+
+  setWorldContext(snapshot: WorldContextSnapshot | null): void {
+    this.setJson('world_context', snapshot)
+  }
+}
+
+function normalizeMatchText(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/[\s，。！？!?,、:：;；“”"'‘’（）()【】[\]《》<>·—\-]+/g, '')
+}
+
+export function scoreMemoryRelevance(query: string, target: string): number {
+  return compileMemoryQuery(query)(target)
+}
+
+function buildBigrams(normalized: string): string[] {
+  if (normalized.length < 2) return []
+  const bigrams: string[] = []
+  for (let i = 0; i < normalized.length - 1; i++) {
+    bigrams.push(normalized.slice(i, i + 2))
+  }
+  return bigrams
+}
+
+function hasSufficientBigramOverlap(normalizedTitle: string, normalizedText: string): boolean {
+  const titleBigrams = Array.from(new Set(buildBigrams(normalizedTitle)))
+  if (titleBigrams.length < 3) return false
+  let hits = 0
+  for (const bg of titleBigrams) {
+    if (normalizedText.includes(bg)) hits++
+  }
+  return hits >= 2 && hits / titleBigrams.length >= 0.4
 }
 
 function mapMemoryRow(row: Record<string, unknown>): MemoryRecord {
@@ -750,6 +1101,9 @@ function mapMemoryRow(row: Record<string, unknown>): MemoryRecord {
     tags: JSON.parse(String(row.tags_json ?? '[]')) as string[],
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
+    ...(row.confirmed_at ? { confirmedAt: String(row.confirmed_at) } : {}),
+    ...(row.source_message_id != null ? { sourceMessageId: Number(row.source_message_id) } : {}),
+    ...(row.retired_at ? { retiredAt: String(row.retired_at) } : {}),
   }
 }
 
@@ -809,5 +1163,30 @@ function mapPromiseRow(row: Record<string, unknown>): PromiseRecord {
     status: String(row.status) as PromiseRecord['status'],
     createdAt: String(row.created_at),
     fulfilledAt: row.fulfilled_at ? String(row.fulfilled_at) : null,
+  }
+}
+
+function mapDecisionLogRow(row: Record<string, unknown>): DecisionLogRecord {
+  let drives: DecisionLogRecord['drives'] = {}
+  try {
+    drives = JSON.parse(String(row.drives_json ?? '{}')) as DecisionLogRecord['drives']
+  } catch {
+    drives = {}
+  }
+  const rawKind = String(row.kind ?? 'wakeup')
+  const kind: DecisionLogRecord['kind'] =
+    rawKind === 'consolidation' || rawKind === 'alert' || rawKind === 'guard'
+      ? rawKind
+      : 'wakeup'
+  return {
+    id: Number(row.id),
+    kind,
+    source: String(row.source),
+    shouldWake: Number(row.should_wake) === 1,
+    impulse: String(row.impulse),
+    tone: String(row.tone),
+    summary: String(row.summary),
+    drives,
+    createdAt: String(row.created_at),
   }
 }

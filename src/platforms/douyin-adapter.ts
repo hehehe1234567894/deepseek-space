@@ -1,7 +1,9 @@
+import type { Page } from 'playwright-core'
 import type { BrowserManager } from '../browser/browser-manager.js'
 import { createLogger } from '../logger.js'
-import type { AppConfig, OutboundPayload, RoamFeedItem } from '../types.js'
+import type { AppConfig, InboundSocialEvent, OutboundPayload, RoamFeedItem } from '../types.js'
 import type {
+  InboundMessageHandler,
   PlatformMeta,
   PublishPostResult,
   RoamBrowseResult,
@@ -10,7 +12,7 @@ import type {
   SendMessageResult,
   SocialPlatformAdapter,
 } from './types.js'
-import { parseUmo } from './umo.js'
+import { formatUmo, parseUmo } from './umo.js'
 
 const logger = createLogger('douyin-adapter')
 
@@ -81,6 +83,39 @@ export function parseDouyinSearchCards(cards: RawDouyinCard[]): RoamFeedItem[] {
   return items
 }
 
+export interface RawDouyinDmMessage {
+  sender: 'owner' | 'self' | 'unknown'
+  text: string
+}
+
+export function extractNewDouyinDmMessages(
+  raw: RawDouyinDmMessage[],
+  seenSignatures: Set<string>,
+): string[] {
+  const counts = new Map<string, number>()
+  const added: string[] = []
+  for (const msg of raw) {
+    if (msg.sender !== 'owner') continue
+    const clean = msg.text.replace(/\s+/g, ' ').trim()
+    if (!clean) continue
+    const nextCount = (counts.get(clean) ?? 0) + 1
+    counts.set(clean, nextCount)
+    const sig = `${nextCount}:${clean}`
+    if (seenSignatures.has(sig)) continue
+    seenSignatures.add(sig)
+    if (seenSignatures.size > 500) {
+      const oldest = seenSignatures.values().next().value
+      if (oldest !== undefined) seenSignatures.delete(oldest)
+    }
+    added.push(clean)
+  }
+  return added
+}
+
+export interface DouyinAdapterDeps {
+  listenInbound?: boolean
+}
+
 export class DouyinAdapter implements SocialPlatformAdapter {
   readonly id = 'douyin' as const
   readonly meta: PlatformMeta = {
@@ -91,17 +126,49 @@ export class DouyinAdapter implements SocialPlatformAdapter {
     supportsRoam: true,
   }
 
+  private readonly listenInbound: boolean
+  private readonly seenDmSignatures = new Set<string>()
+  private onInbound?: InboundMessageHandler
+  private pollTimer: NodeJS.Timeout | null = null
+  private stopped = true
+
   constructor(
     private readonly config: AppConfig,
     private readonly browserManager: BrowserManager,
-  ) {}
+    deps: DouyinAdapterDeps = {},
+  ) {
+    this.listenInbound = deps.listenInbound ?? false
+  }
 
-  async start(): Promise<void> {
-    // Browser-backed on demand
+  async start(onInbound?: InboundMessageHandler): Promise<void> {
+    this.onInbound = onInbound
+    this.stopped = false
+    const pollMinutes = this.config.platforms.douyin.pollInboundMinutes ?? 0
+    const ownerTarget =
+      this.config.owner.channels.douyinName.trim() ||
+      this.config.owner.channels.douyinUid.trim()
+
+    if (!this.listenInbound || pollMinutes <= 0 || !ownerTarget) {
+      return
+    }
+
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer)
+    }
+    this.pollTimer = setInterval(() => {
+      void this.checkDirectMessages({ emitInbound: true }).catch((err) => {
+        logger.warn('Douyin inbound DM check failed', err)
+      })
+    }, pollMinutes * 60_000)
+    this.pollTimer.unref?.()
   }
 
   async stop(): Promise<void> {
-    // Managed by BrowserManager
+    this.stopped = true
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer)
+      this.pollTimer = null
+    }
   }
 
   async browseFeed(opts: { tab?: string; limit?: number } = {}): Promise<RoamBrowseResult> {
@@ -357,6 +424,8 @@ export class DouyinAdapter implements SocialPlatformAdapter {
 
   async sendMessage(umo: string, payload: OutboundPayload): Promise<SendMessageResult> {
     const { targetId } = parseUmo(umo)
+    const owner = this.config.owner.channels
+    const contact = targetId === owner.douyinUid.trim() ? owner.douyinName.trim() || targetId : targetId
     try {
       return await this.browserManager.withPage('douyin', async (page) => {
         await page.goto('https://www.douyin.com/', { waitUntil: 'domcontentloaded' })
@@ -385,22 +454,43 @@ export class DouyinAdapter implements SocialPlatformAdapter {
         await msgBtn.click()
         await page.waitForTimeout(1_200)
 
-        const targetContact = page.locator(`text=${targetId}`).first()
-        if ((await targetContact.count()) === 0) {
+        const found = await this.locateDmContact(page, contact)
+        if (!found) {
           return {
             ok: false,
             platform: 'douyin',
             umo,
             status: 'error',
-            error: `在抖音私信列表未找到联系人 "${targetId}"，请确认 owner.channels.douyinName 设置正确且双方有过私信记录。`,
+            error: `在抖音私信列表及搜索中未找到联系人 "${contact}"，请确认 owner.channels.douyinName 设置正确且双方有过私信记录。`,
           }
         }
-        await targetContact.click()
         await page.waitForTimeout(800)
 
-        const editor = page.locator('[contenteditable="true"], textarea').last()
+        const editor = page
+          .locator(
+            '[data-e2e="im-input"] [contenteditable="true"], .DraftEditor-root [contenteditable="true"], [contenteditable="true"], textarea',
+          )
+          .last()
+        if ((await editor.count()) === 0) {
+          return {
+            ok: false,
+            platform: 'douyin',
+            umo,
+            status: 'error',
+            error: '未找到抖音私信输入框，可能页面尚未加载完成或网页结构已更新。',
+          }
+        }
         await editor.click()
-        await page.keyboard.type(payload.text, { delay: 25 })
+        const lines = payload.text.split(/\r?\n/)
+        for (let i = 0; i < lines.length; i++) {
+          const line = lines[i] ?? ''
+          if (line.length > 0) {
+            await page.keyboard.type(line, { delay: 25 })
+          }
+          if (i < lines.length - 1) {
+            await page.keyboard.press('Shift+Enter')
+          }
+        }
         await page.keyboard.press('Enter')
         await page.waitForTimeout(1_000)
 
@@ -412,6 +502,162 @@ export class DouyinAdapter implements SocialPlatformAdapter {
         platform: 'douyin',
         umo,
         status: 'error',
+        error: err instanceof Error ? err.message : String(err),
+      }
+    }
+  }
+
+  private async locateDmContact(page: Page, targetId: string): Promise<boolean> {
+    const direct = page.locator(`text=${targetId}`).first()
+    if ((await direct.count()) > 0) {
+      await direct.click()
+      return true
+    }
+
+    const searchBox = page
+      .locator('input[placeholder*="搜索"], [data-e2e="im-search-input"]')
+      .first()
+    if ((await searchBox.count()) > 0) {
+      await searchBox.click()
+      await searchBox.fill(targetId).catch(async () => {
+        await page.keyboard.type(targetId, { delay: 30 })
+      })
+      await page.waitForTimeout(1_000)
+      const searched = page.locator(`text=${targetId}`).first()
+      if ((await searched.count()) > 0) {
+        await searched.click()
+        return true
+      }
+    }
+    return false
+  }
+
+  async checkDirectMessages(
+    opts?: { emitInbound?: boolean; baselineOnly?: boolean },
+  ): Promise<RoamBrowseResult> {
+    if (!this.config.platforms.douyin.enabled) {
+      return {
+        ok: false,
+        platform: 'douyin',
+        status: 'not_supported',
+        items: [],
+        error: 'Douyin adapter is disabled.',
+      }
+    }
+    const ownerName =
+      this.config.owner.channels.douyinName.trim() ||
+      this.config.owner.channels.douyinUid.trim()
+    if (!ownerName) {
+      return {
+        ok: false,
+        platform: 'douyin',
+        status: 'error',
+        items: [],
+        error: '未配置 owner.channels.douyinName 或 douyinUid，无法定位抖音私信会话。',
+      }
+    }
+
+    try {
+      return await this.browserManager.withPage('douyin', async (page) => {
+        await page.goto('https://www.douyin.com/', { waitUntil: 'domcontentloaded' })
+        await page.waitForTimeout(2_000)
+        const challenge = await this.browserManager.detectChallenge(page, 'douyin')
+        if (challenge.blocked) {
+          return {
+            ok: false,
+            platform: 'douyin',
+            status: challenge.kind === 'none' ? 'error' : challenge.kind,
+            items: [],
+            error: challenge.reason,
+          }
+        }
+
+        const msgBtn = page
+          .locator('[data-e2e="im-entry"], button:has-text("私信"), a:has-text("私信")')
+          .first()
+        if ((await msgBtn.count()) === 0) {
+          return {
+            ok: false,
+            platform: 'douyin',
+            status: 'login_required',
+            items: [],
+            error: '未找到抖音私信入口，可能尚未登录。请运行 npm run login -- douyin。',
+          }
+        }
+        await msgBtn.click()
+        await page.waitForTimeout(1_200)
+
+        const found = await this.locateDmContact(page, ownerName)
+        if (!found) {
+          return {
+            ok: false,
+            platform: 'douyin',
+            status: 'error',
+            items: [],
+            error: `在抖音私信列表及搜索中未找到联系人 "${ownerName}"。`,
+          }
+        }
+        await page.waitForTimeout(800)
+
+        const rawMsgs = await page.evaluate(() => {
+          const nodes = Array.from(
+            document.querySelectorAll('[data-e2e*="message"], [class*="message-item"], [class*="msg-item"]'),
+          ).slice(-20)
+          return nodes.map((node) => {
+            const cls = (node.getAttribute('class') ?? '').toLowerCase()
+            const isSelf =
+              cls.includes('self') ||
+              cls.includes('right') ||
+              cls.includes('mine') ||
+              cls.includes('send')
+            const sender: 'owner' | 'self' | 'unknown' = isSelf ? 'self' : 'owner'
+            return {
+              sender,
+              text: (node.textContent ?? '').trim(),
+            }
+          })
+        })
+
+        const isBaseline = opts?.baselineOnly || this.seenDmSignatures.size === 0
+        const newOwnerTexts = extractNewDouyinDmMessages(rawMsgs, this.seenDmSignatures)
+        const senderUid = this.config.owner.channels.douyinUid.trim() || ownerName
+
+        if (!isBaseline && opts?.emitInbound && this.onInbound) {
+          for (const text of newOwnerTexts) {
+            const event: InboundSocialEvent = {
+              platform: 'douyin',
+              umo: formatUmo('douyin', 'private', senderUid),
+              senderId: senderUid,
+              senderName: ownerName,
+              eventKind: 'message',
+              text,
+              imageUrls: [],
+              receivedAt: new Date().toISOString(),
+            }
+            await this.onInbound(event)
+          }
+        }
+
+        const items: RoamFeedItem[] = rawMsgs
+          .filter((m) => m.text.length > 0)
+          .slice(-10)
+          .map((m, idx) => ({
+            platform: 'douyin',
+            itemId: `dm-${idx}`,
+            url: 'https://www.douyin.com/',
+            title: m.text.slice(0, 60),
+            author: m.sender === 'self' ? '我' : ownerName,
+            summary: m.text.slice(0, 220),
+          }))
+
+        return { ok: true, platform: 'douyin', status: 'ok', items }
+      })
+    } catch (err) {
+      return {
+        ok: false,
+        platform: 'douyin',
+        status: 'error',
+        items: [],
         error: err instanceof Error ? err.message : String(err),
       }
     }

@@ -16,6 +16,7 @@ export const PLATFORM_HOME_URLS: Record<PlatformId, string> = {
   bilibili: 'https://www.bilibili.com',
   douyin: 'https://www.douyin.com',
   qq: 'https://user.qzone.qq.com',
+  wecom: 'https://work.weixin.qq.com',
 }
 
 export type BrowserContextLauncher = (
@@ -23,23 +24,129 @@ export type BrowserContextLauncher = (
   options: Parameters<typeof chromium.launchPersistentContext>[1],
 ) => Promise<BrowserContext>
 
+const exitCleanups = new Set<() => void>()
+let exitHookRegistered = false
+
+function registerExitCleanup(fn: () => void): void {
+  exitCleanups.add(fn)
+  if (!exitHookRegistered) {
+    exitHookRegistered = true
+    process.once('exit', () => {
+      for (const cleanup of exitCleanups) {
+        try {
+          cleanup()
+        } catch {
+          // Best-effort lock cleanup on exit
+        }
+      }
+    })
+  }
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM'
+  }
+}
+
 export class BrowserManager {
   private readonly contexts = new Map<PlatformId, BrowserContext>()
   private readonly queues = new Map<PlatformId, Promise<void>>()
+  private readonly ownedLocks = new Set<PlatformId>()
   private readonly launcher: BrowserContextLauncher
+  private readonly lockTimeoutMs: number
+  private readonly cleanupHook: () => void
 
   constructor(
     private readonly profilesDir: string,
     private readonly config: BrowserConfig,
     launcher?: BrowserContextLauncher,
+    opts?: { lockTimeoutMs?: number },
   ) {
     this.launcher =
       launcher ??
       ((userDataDir, options) => chromium.launchPersistentContext(userDataDir, options))
+    this.lockTimeoutMs = opts?.lockTimeoutMs ?? 10_000
+    this.cleanupHook = () => {
+      for (const platform of Array.from(this.ownedLocks)) {
+        this.releaseProfileLock(platform)
+      }
+    }
+    registerExitCleanup(this.cleanupHook)
   }
 
   getProfileDir(platform: PlatformId): string {
     return path.join(this.profilesDir, platform)
+  }
+
+  getLockPath(platform: PlatformId): string {
+    return path.join(this.profilesDir, `.${platform}.lock`)
+  }
+
+  private async acquireProfileLock(
+    platform: PlatformId,
+    timeoutMs: number = this.lockTimeoutMs,
+  ): Promise<void> {
+    if (this.ownedLocks.has(platform)) return
+    fs.mkdirSync(this.profilesDir, { recursive: true })
+    const lockPath = this.getLockPath(platform)
+    const deadline = Date.now() + Math.max(50, timeoutMs)
+
+    while (true) {
+      try {
+        const fd = fs.openSync(lockPath, 'wx')
+        try {
+          fs.writeFileSync(
+            fd,
+            JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }),
+            'utf8',
+          )
+        } finally {
+          fs.closeSync(fd)
+        }
+        this.ownedLocks.add(platform)
+        return
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
+          throw err
+        }
+        let holderPid: number | undefined
+        try {
+          const parsed = JSON.parse(fs.readFileSync(lockPath, 'utf8')) as { pid?: number }
+          holderPid = parsed.pid
+        } catch {
+          // Malformed or racing lock file
+        }
+        if (typeof holderPid === 'number' && !isProcessAlive(holderPid)) {
+          fs.rmSync(lockPath, { force: true })
+          continue
+        }
+        if (Date.now() >= deadline) {
+          throw new Error(
+            `${platform} 浏览器登录配置正被另一进程占用 (PID=${holderPid ?? 'unknown'})，请关闭占用进程或稍后重试。`,
+          )
+        }
+        await new Promise((resolve) => setTimeout(resolve, 60))
+      }
+    }
+  }
+
+  private releaseProfileLock(platform: PlatformId): void {
+    if (!this.ownedLocks.has(platform)) return
+    this.ownedLocks.delete(platform)
+    const lockPath = this.getLockPath(platform)
+    try {
+      const parsed = JSON.parse(fs.readFileSync(lockPath, 'utf8')) as { pid?: number }
+      if (parsed.pid === undefined || parsed.pid === process.pid) {
+        fs.rmSync(lockPath, { force: true })
+      }
+    } catch {
+      fs.rmSync(lockPath, { force: true })
+    }
   }
 
   hasProfileData(platform: PlatformId): boolean {
@@ -107,23 +214,33 @@ export class BrowserManager {
     return ctx
   }
 
-  async withPage<T>(platform: PlatformId, fn: (page: Page) => Promise<T>): Promise<T> {
+  async withPage<T>(platform: PlatformId, fn: (page: Page) => Promise<T>, headlessOverride?: boolean): Promise<T> {
     return this.enqueue(platform, async () => {
-      const ctx = await this.getContext(platform)
-      const page = await ctx.newPage()
-      page.setDefaultTimeout(20_000)
+      await this.acquireProfileLock(platform)
       try {
-        return await fn(page)
+        const ctx = await this.getContext(platform, headlessOverride)
+        const page = await ctx.newPage()
+        page.setDefaultTimeout(20_000)
+        try {
+          return await fn(page)
+        } finally {
+          await page.close().catch(() => undefined)
+        }
       } finally {
-        await page.close().catch(() => undefined)
+        await this.closePlatform(platform)
       }
     })
   }
 
   async getCookies(platform: PlatformId, urls: string[]): Promise<Cookie[]> {
     return this.enqueue(platform, async () => {
-      const ctx = await this.getContext(platform)
-      return ctx.cookies(urls)
+      await this.acquireProfileLock(platform)
+      try {
+        const ctx = await this.getContext(platform)
+        return await ctx.cookies(urls)
+      } finally {
+        await this.closePlatform(platform)
+      }
     })
   }
 
@@ -137,40 +254,58 @@ export class BrowserManager {
     waitForClose?: Promise<void>,
   ): Promise<void> {
     logger.info(`Opening visible Chrome window for ${platform} login`, { url })
-    const ctx = await this.getContext(platform, false)
-    const page = ctx.pages()[0] ?? (await ctx.newPage())
-    await page.goto(url, { waitUntil: 'domcontentloaded' })
+    await this.acquireProfileLock(platform)
+    try {
+      const ctx = await this.getContext(platform, false)
+      const page = ctx.pages()[0] ?? (await ctx.newPage())
+      await page.goto(url, { waitUntil: 'domcontentloaded' })
 
-    if (waitForClose) {
-      await waitForClose
-    } else {
-      await new Promise<void>((resolve) => {
-        ctx.once('close', () => resolve())
-      })
+      if (waitForClose) {
+        await waitForClose
+      } else {
+        await new Promise<void>((resolve) => {
+          ctx.once('close', () => resolve())
+        })
+      }
+    } finally {
+      await this.closePlatform(platform)
     }
-    await this.closePlatform(platform)
   }
 
   async detectChallenge(page: Page, platform: PlatformId): Promise<ChallengeDetectionResult> {
     const url = page.url()
+    const pageTitle = await page.title().catch(() => '')
     const bodySnippet = await page
-      .evaluate(() => (document.body?.innerText ?? '').slice(0, 1200))
+      .evaluate(() => {
+        const text = (document.body?.innerText ?? '').slice(0, 1200)
+        const iframeSrcs = Array.from(document.querySelectorAll('iframe'))
+          .map((f) => f.getAttribute('src') ?? '')
+          .filter((src) => /captcha|verify|rmc/i.test(src))
+          .join(' ')
+        return `${text} ${iframeSrcs}`.trim()
+      })
       .catch(() => '')
 
-    return classifyPageChallenge(url, bodySnippet, platform)
+    return classifyPageChallenge(url, bodySnippet, platform, pageTitle)
   }
 
   async closePlatform(platform: PlatformId): Promise<void> {
     const ctx = this.contexts.get(platform)
-    if (!ctx) return
-    this.contexts.delete(platform)
-    await ctx.close().catch(() => undefined)
+    if (ctx) {
+      this.contexts.delete(platform)
+      await ctx.close().catch(() => undefined)
+    }
+    this.releaseProfileLock(platform)
   }
 
   async closeAll(): Promise<void> {
     const entries = Array.from(this.contexts.entries())
     this.contexts.clear()
     await Promise.all(entries.map(([, ctx]) => ctx.close().catch(() => undefined)))
+    for (const platform of Array.from(this.ownedLocks)) {
+      this.releaseProfileLock(platform)
+    }
+    exitCleanups.delete(this.cleanupHook)
   }
 }
 
@@ -178,17 +313,21 @@ export function classifyPageChallenge(
   url: string,
   bodyText: string,
   platform: PlatformId,
+  pageTitle = '',
 ): ChallengeDetectionResult {
   const lowerUrl = url.toLowerCase()
   const lowerBody = bodyText.toLowerCase()
+  const lowerTitle = pageTitle.toLowerCase()
+  const combined = `${lowerTitle} ${lowerBody}`
 
   if (
-    lowerBody.includes('验证码') ||
-    lowerBody.includes('滑块') ||
-    lowerBody.includes('拖动滑块') ||
-    lowerBody.includes('安全验证') ||
-    lowerBody.includes('人机验证') ||
-    lowerBody.includes('captcha') ||
+    combined.includes('验证码') ||
+    combined.includes('滑块') ||
+    combined.includes('拖动滑块') ||
+    combined.includes('安全验证') ||
+    combined.includes('人机验证') ||
+    combined.includes('captcha') ||
+    combined.includes('rmc-nocaptcha') ||
     lowerUrl.includes('captcha') ||
     lowerUrl.includes('verify')
   ) {
@@ -203,10 +342,11 @@ export function classifyPageChallenge(
     lowerUrl.includes('passport.bilibili.com') ||
     lowerUrl.includes('xlogin.ptlogin2.qq.com') ||
     (platform === 'douyin' &&
-      (lowerBody.includes('扫码登录') ||
-        lowerBody.includes('登录后即可') ||
-        lowerBody.includes('手机号登录'))) ||
-    (platform === 'qq' && lowerBody.includes('扫码登录'))
+      (combined.includes('扫码登录') ||
+        combined.includes('登录后即可') ||
+        combined.includes('手机号登录') ||
+        lowerTitle.includes('登录'))) ||
+    (platform === 'qq' && combined.includes('扫码登录'))
   ) {
     return {
       blocked: true,

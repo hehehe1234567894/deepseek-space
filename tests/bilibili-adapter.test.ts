@@ -2,6 +2,7 @@ import os from 'node:os'
 import { describe, expect, it, vi } from 'vitest'
 import { BilibiliAdapter, extractBvid } from '../src/platforms/bilibili-adapter.js'
 import { mixWbiKey, signWbiParams } from '../src/platforms/bilibili-wbi.js'
+import type { InboundSocialEvent } from '../src/types.js'
 import { createTestConfig } from './fixtures.js'
 
 describe('BilibiliAdapter', () => {
@@ -129,7 +130,8 @@ describe('BilibiliAdapter', () => {
           }),
         )
       }
-      if (s.includes('/reply/main')) {
+      if (s.includes('/reply/wbi/main')) {
+        expect(s).toContain('w_rid=')
         return new Response(
           JSON.stringify({
             code: 0,
@@ -168,5 +170,139 @@ describe('BilibiliAdapter', () => {
     const dm = await adapter.sendMessage('bilibili:private:998877', { text: '推荐你看这个UP' })
     expect(dm.ok).toBe(true)
     expect(dm.messageId).toBe('112233')
+  })
+
+  it('enriches auth cookies with buvid3/buvid4 and uses random dev_id UUID on DM send', async () => {
+    const cfg = createTestConfig(os.tmpdir())
+    let capturedCookie = ''
+    let capturedBody = ''
+
+    const fetchMock = vi.fn(async (url: string | URL, init?: RequestInit) => {
+      const s = String(url)
+      if (s.includes('/x/frontend/finger/spi')) {
+        return new Response(
+          JSON.stringify({ code: 0, data: { b_3: 'B3_MOCK', b_4: 'B4_MOCK' } }),
+        )
+      }
+      if (s.includes('/send_msg') && init?.method === 'POST') {
+        const headers = init.headers as Record<string, string>
+        capturedCookie = headers.cookie ?? ''
+        capturedBody = String(init.body ?? '')
+        return new Response(JSON.stringify({ code: 0, data: { msg_key: '9988' } }))
+      }
+      return new Response(JSON.stringify({ code: -1 }), { status: 400 })
+    })
+
+    const adapter = new BilibiliAdapter(cfg, { fetchFn: fetchMock as unknown as typeof fetch })
+    expect(await adapter.ensureBuvidCookies(undefined)).toBe('buvid3=B3_MOCK; buvid4=B4_MOCK')
+    const res = await adapter.sendMessage('bilibili:private:998877', { text: '刚看到一个好视频' })
+    expect(res.ok).toBe(true)
+    expect(capturedCookie).toContain('buvid3=B3_MOCK')
+    expect(capturedCookie).toContain('buvid4=B4_MOCK')
+
+    const parsedBody = new URLSearchParams(capturedBody)
+    const devId = parsedBody.get('msg[dev_id]') ?? ''
+    expect(devId).toMatch(/^[0-9A-F]{8}-[0-9A-F]{4}-4[0-9A-F]{3}-[89AB][0-9A-F]{3}-[0-9A-F]{12}$/)
+    expect(devId).not.toBe('A1B2C3D4-E5F6-4789-9012-ABCDEF123456')
+  })
+
+  it('polls new owner Bilibili DMs while skipping baseline history and self messages', async () => {
+    const cfg = createTestConfig(os.tmpdir())
+    cfg.platforms.bilibili.sessdata = 's_ok'
+    cfg.platforms.bilibili.biliJct = 'j_ok'
+    cfg.platforms.bilibili.dedeUserId = '123456'
+
+    const pollPayloads = [
+      // Baseline poll -> historical seqno 10 ignored
+      {
+        code: 0,
+        data: {
+          messages: [
+            {
+              sender_uid: 998877,
+              msg_seqno: 10,
+              msg_type: 1,
+              content: JSON.stringify({ content: '昨天发过的老消息' }),
+              timestamp: 1700000000,
+            },
+          ],
+        },
+      },
+      // Second poll -> seqno 11 (self) ignored, seqno 12 (text) & 13 (share) emitted
+      {
+        code: 0,
+        data: {
+          messages: [
+            {
+              sender_uid: 998877,
+              msg_seqno: 10,
+              msg_type: 1,
+              content: JSON.stringify({ content: '昨天发过的老消息' }),
+              timestamp: 1700000000,
+            },
+            {
+              sender_uid: 123456,
+              msg_seqno: 11,
+              msg_type: 1,
+              content: JSON.stringify({ content: '我自己发的' }),
+              timestamp: 1700000010,
+            },
+            {
+              sender_uid: 998877,
+              msg_seqno: 12,
+              msg_type: 1,
+              content: JSON.stringify({ content: '我也超爱这个UP' }),
+              timestamp: 1700000020,
+            },
+            {
+              sender_uid: 998877,
+              msg_seqno: 13,
+              msg_type: 7,
+              content: JSON.stringify({ title: '猫猫神作', url: 'https://www.bilibili.com/video/BV1ab411c7mD' }),
+              timestamp: 1700000030,
+            },
+          ],
+        },
+      },
+    ]
+
+    let pollIdx = 0
+    const fetchMock = vi.fn(async (url: string | URL) => {
+      const s = String(url)
+      if (s.includes('/x/frontend/finger/spi')) {
+        return new Response(JSON.stringify({ code: 0, data: { b_3: 'B3', b_4: 'B4' } }))
+      }
+      if (s.includes('/fetch_session_msgs')) {
+        const body = pollPayloads[Math.min(pollIdx++, pollPayloads.length - 1)]!
+        return new Response(JSON.stringify(body))
+      }
+      return new Response('{}', { status: 404 })
+    })
+
+    const received: InboundSocialEvent[] = []
+    const adapter = new BilibiliAdapter(cfg, {
+      fetchFn: fetchMock as unknown as typeof fetch,
+      listenInbound: false,
+    })
+    await adapter.start((ev) => {
+      received.push(ev)
+    })
+
+    const baselineEvents = await adapter.pollInboundMessages({ baselineOnly: true })
+    expect(baselineEvents).toHaveLength(0)
+
+    const newEvents = await adapter.pollInboundMessages()
+    expect(newEvents).toHaveLength(2)
+    expect(received).toHaveLength(2)
+    expect(received[0]).toMatchObject({
+      platform: 'bilibili',
+      umo: 'bilibili:private:998877',
+      text: '我也超爱这个UP',
+    })
+    expect(received[1]?.text).toContain('[B站分享] 猫猫神作')
+
+    // Re-polling same seqno emits nothing
+    expect(await adapter.pollInboundMessages()).toHaveLength(0)
+    await adapter.stop()
   })
 })
